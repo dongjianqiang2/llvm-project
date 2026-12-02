@@ -1,6 +1,11 @@
 //===-- EJitOptimizer.cpp - JIT Optimization Pipeline ---------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
+
+#ifdef EJIT_ASAN
+#include "EJitAsan.h"
+#include "llvm/IR/IRBuilder.h"
+#endif
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
 #include "llvm/ExecutionEngine/EJIT/EJitBranchProfile.h"
 #include "llvm/ADT/DenseSet.h"
@@ -177,6 +182,218 @@ resolveBoundViews(const Module &M, const SpecializationContext &ctx) {
   return Views;
 }
 
+#ifdef EJIT_ASAN
+/// Emit the EJIT-ASAN entry stub (see EJIT_ASAN_CHECK.md for the shape) at
+/// the very end of runPipeline, after the last StructFieldPass run and the
+/// audit snapshot, so no later pass can re-fold the check loads. Every
+/// function with its own bound folds gets a stub; one gate call per entry,
+/// and the gate's returned rank selects the bound argument this scan
+/// checks — all of its published fields. Folded fields compare their baked
+/// constant, drift fields report the observed value through the hook;
+/// everything rejoins — report-only.
+static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
+  EJitAsanCapture *Cap = Ctx.asanCapture;
+  if (!Cap || Cap->entryFolds.empty())
+    return;
+  Function *F = M.getFunction(Ctx.fnName);
+  if (!F || F->isDeclaration())
+    return;
+  // A fold captured from another function's formals belongs to THAT
+  // function's argument list; only the entry's own folds are emittable.
+  unsigned Foreign = 0;
+  for (const EJitAsanEntryFold &EF : Cap->entryFolds)
+    if (EF.function != Ctx.fnName || EF.argNo >= F->arg_size())
+      ++Foreign;
+  if (Foreign == Cap->entryFolds.size())
+    return; // Nothing emittable for this function.
+  if (Foreign)
+    EJIT_DIAG_VERBOSE("[EJIT-ASAN] entry stub skipped %u fold(s) owned by "
+                      "other module functions fn=%s",
+                      Foreign, Ctx.fnName.c_str());
+  const uint32_t Slot = ejitAsanClaimSlot(Ctx.fnName);
+  if (Slot == kEJitAsanNoSlot) {
+    EJIT_DIAG("[EJIT-ASAN] capture DROPPED: slot table full (cap=%d) fn=%s",
+              EJIT_ASAN_MAX_SLOTS, Ctx.fnName.c_str());
+    return;
+  }
+  SmallVector<EJitAsanEntryFold *, 8> Published;
+  unsigned BudgetSkipped = 0;
+  for (EJitAsanEntryFold &EF : Cap->entryFolds) {
+    if (EF.function != Ctx.fnName || EF.argNo >= F->arg_size())
+      continue; // Counted and logged above.
+    const uint8_t Kind = EF.folded ? kEJitAsanKindFolded : kEJitAsanKindDrift;
+    const uint32_t Site =
+        ejitAsanPublishSite(Slot, Ctx.fnName, EF.period, Kind,
+                            static_cast<uint8_t>(Ctx.tier), EF.argNo,
+                            EF.width, EF.align, EF.byteOffset, EF.expected);
+    if (Site == kEJitAsanNoSite) {
+      ++BudgetSkipped;
+      continue;
+    }
+    EF.siteId = Site;
+    Published.push_back(&EF);
+  }
+  if (Published.empty())
+    // Everything own was budget-skipped: a gate-only stub would charge the
+    // function for nothing.
+    return;
+  if (BudgetSkipped)
+    // One line per compile, mirroring the version-budget discipline — this
+    // capture's remaining folds stay worker-probe-only.
+    EJIT_DIAG("[EJIT-ASAN] capture DROPPED: site budget full (cap=%d) "
+              "fn=%s folds=%u",
+              EJIT_ASAN_MAX_SITES, Ctx.fnName.c_str(), BudgetSkipped);
+  SmallVector<uint32_t, 8> RankArgs;
+  for (const EJitAsanEntryFold *EF : Published)
+    if (!is_contained(RankArgs, EF->argNo))
+      RankArgs.push_back(EF->argNo);
+  sort(RankArgs);
+  // Before emission, and only once at least one site is published: this
+  // ordering is the gate's liveness invariant — a nonzero boundCount
+  // implies activeSites >= 1 implies a real stub exists, so an armed slot
+  // can never be a dead slot the claim path might rename. The version goes
+  // live only after the compile, so the next arming on any core serves
+  // every bound argument this stub scans.
+  ejitAsanSetSlotBound(Slot, RankArgs.size());
+  EJIT_DIAG("entry stub fn=%s slot=%u fields=%llu bound=%llu",
+            Ctx.fnName.c_str(), Slot,
+            static_cast<unsigned long long>(Published.size()),
+            static_cast<unsigned long long>(RankArgs.size()));
+
+  LLVMContext &C = M.getContext();
+  auto *GateTy =
+      FunctionType::get(Type::getInt32Ty(C), {Type::getInt32Ty(C)}, false);
+  auto *HookTy = FunctionType::get(
+      Type::getVoidTy(C),
+      {Type::getInt32Ty(C), PointerType::get(C, 0), Type::getInt64Ty(C)},
+      false);
+  FunctionCallee Gate = M.getOrInsertFunction("__ejit_asan_gate", GateTy);
+  FunctionCallee Hook = M.getOrInsertFunction("__ejit_asan_mismatch", HookTy);
+
+  // Split the entry block after its PHIs (if any): the head keeps every
+  // predecessor and PHIs untouched; the rest becomes the continuation.
+  BasicBlock *Head = &F->getEntryBlock();
+  BasicBlock::iterator It = Head->begin();
+  while (isa<PHINode>(It))
+    ++It;
+  BasicBlock *Cont = Head->splitBasicBlock(It, "asan.cont");
+  Head->getTerminator()->eraseFromParent();
+  IRBuilder<> B(Head);
+#ifdef EJIT_FREESTANDING
+  // The per-core schedule is one plain global (the platform gives every
+  // core its own instance), so the stub reaches it with one constant load:
+  // a call of a NON-served function costs that load, a compare, and a
+  // branch — no call, no write, no shared traffic. Only the served
+  // function's calls go further: the countdown skip below, then the gate.
+  auto *Cell = cast<GlobalVariable>(
+      M.getOrInsertGlobal("__ejit_asan_cell", B.getInt8Ty()));
+  auto *ActAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitAsanCell, active)), "asan.cact");
+  Value *Act =
+      B.CreateAlignedLoad(B.getInt32Ty(), ActAddr, Align(4), "asan.active");
+  Value *Go = B.CreateOr(
+      B.CreateICmpEQ(Act, B.getInt32(0), "asan.idle"),
+      B.CreateICmpEQ(Act, B.getInt32(Slot + 1), "asan.mine"), "asan.go");
+  BasicBlock *Served = BasicBlock::Create(C, "asan.served", F, Cont);
+  B.CreateCondBr(Go, Served, Cont);
+  B.SetInsertPoint(Served);
+  // Interval skip, inline on the private cell: a plain load and store, the
+  // owning core is the only writer.
+  auto *CdAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitAsanCell, countdown)), "asan.ccd");
+  Value *Cd =
+      B.CreateAlignedLoad(B.getInt32Ty(), CdAddr, Align(4), "asan.cd");
+  BasicBlock *Dec = BasicBlock::Create(C, "asan.dec", F, Cont);
+  BasicBlock *GateBB = BasicBlock::Create(C, "asan.gate", F, Cont);
+  B.CreateCondBr(B.CreateICmpNE(Cd, B.getInt32(0), "asan.skip"), Dec, GateBB);
+  B.SetInsertPoint(Dec);
+  B.CreateAlignedStore(B.CreateSub(Cd, B.getInt32(1), "asan.next"), CdAddr,
+                       Align(4));
+  B.CreateBr(Cont);
+  B.SetInsertPoint(GateBB);
+#else
+  BasicBlock *GateBB = BasicBlock::Create(C, "asan.gate", F, Cont);
+  B.CreateBr(GateBB);
+  B.SetInsertPoint(GateBB);
+#endif
+  CallInst *Sub = B.CreateCall(Gate, {B.getInt32(Slot)}, "asan.sub");
+  SwitchInst *Rotate =
+      B.CreateSwitch(Sub, Cont, static_cast<unsigned>(RankArgs.size()));
+
+  for (unsigned Rank = 0; Rank < RankArgs.size(); ++Rank) {
+    BasicBlock *Check =
+        BasicBlock::Create(C, ("asan.check" + Twine(Rank)).str(), F, Cont);
+    Rotate->addCase(B.getInt32(Rank), Check);
+    B.SetInsertPoint(Check);
+    for (EJitAsanEntryFold *EF : Published) {
+      if (EF->argNo != RankArgs[Rank])
+        continue;
+      Type *LoadTy = EF->width == 1 ? Type::getInt1Ty(C)
+                                    : Type::getIntNTy(C, EF->width);
+      Argument *Arg = F->getArg(EF->argNo);
+      Value *Addr =
+          B.CreateInBoundsGEP(B.getInt8Ty(), Arg, B.getInt64(EF->byteOffset));
+      if (!EF->folded) {
+        // Drift observation: every scan of this argument reports the field
+        // value through the hook — no comparison here; the hook protocol
+        // judges it against the last-seen baseline. Acquire when the
+        // original load was atomic.
+        LoadInst *V = B.CreateAlignedLoad(LoadTy, Addr, MaybeAlign(EF->align));
+        if (EF->atomic)
+          V->setAtomic(AtomicOrdering::Acquire);
+        B.CreateCall(Hook,
+                     {B.getInt32(EF->siteId), Arg,
+                      B.CreateZExt(V, B.getInt64Ty(), "asan.seen")});
+        continue;
+      }
+      Value *V = B.CreateAlignedLoad(LoadTy, Addr, MaybeAlign(EF->align));
+      Value *Ok =
+          B.CreateICmpEQ(V, ConstantInt::get(LoadTy, EF->expected), "asan.ok");
+      BasicBlock *Fail = BasicBlock::Create(C, "asan.fail", F, Cont);
+      BasicBlock *GoOn = BasicBlock::Create(C, "asan.next", F, Cont);
+      B.CreateCondBr(Ok, GoOn, Fail);
+      B.SetInsertPoint(Fail);
+      B.CreateCall(Hook, {B.getInt32(EF->siteId), Arg,
+                          B.CreateZExt(V, B.getInt64Ty(), "asan.bad")});
+      B.CreateBr(GoOn);
+      B.SetInsertPoint(GoOn);
+    }
+    B.CreateBr(Cont);
+  }
+}
+
+// Final-module drift walk: classify the annotated loads that survived the
+// fold patterns and enumerate registered objects' annotated fields into
+// the capture. Runs BEFORE emitAsanEntryChecks (the stub's own check
+// loads match the metadata-free bound-field fallback).
+static void captureAsanDrift(Module &M, const SpecializationContext &Ctx,
+                             PeriodArrayRegistry &Registry) {
+  if (!Ctx.asanCapture)
+    return;
+  EJIT_DIAG("drift walk enter fn=%s bound_ptrs=%llu", Ctx.fnName.c_str(),
+            static_cast<unsigned long long>(Ctx.boundPointers.size()));
+  // Same construction as the substitution pass: without the root function
+  // the bound-argument propagation falls back to unique-binder inference,
+  // which is ambiguous in multi-entry modules and loses every bound state.
+  SmallVector<EJitLocalWitnessPeriod, 4> LocalPeriods;
+  for (const auto &Dim : Ctx.dimensions)
+    LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
+  EJitStructFieldPass Pass(Registry, Ctx.boundPointers, Ctx.fnName,
+                           LocalPeriods);
+  Pass.setAsanNoFoldLoads(Ctx.asanMode);
+  Pass.initFromModule(M);
+  Pass.captureDriftSites(M, *Ctx.asanCapture);
+  EJIT_DIAG("drift walk exit fn=%s folds=%llu annotated=%llu uncovered=%llu",
+            Ctx.fnName.c_str(),
+            static_cast<unsigned long long>(Ctx.asanCapture->entryFolds.size()),
+            static_cast<unsigned long long>(
+                Ctx.asanCapture->annotatedFields.size()),
+            static_cast<unsigned long long>(Ctx.asanCapture->driftUncovered));
+}
+#endif
+
 void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
   // All tier exits, including temporary PGO Gen and audit-only Baseline, must
   // return executable IR with real runtime inputs and no private marker.
@@ -240,6 +457,9 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
   // Phase 1 - specialize (common to all tiers): turn the period index and
   // every period_const field into a compile-time constant.
   const auto BoundViews = resolveBoundViews(M, ctx);
+  EJIT_DIAG("bound views fn=%s resolved=%llu/%llu", ctx.fnName.c_str(),
+            static_cast<unsigned long long>(BoundViews.size()),
+            static_cast<unsigned long long>(ctx.boundPointers.size()));
   applyBoundPointerFacts(M, ctx);
   preReplacePeriodIndices(M, ctx);
   runInstCombine(M);
@@ -473,6 +693,11 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
     recordPeriodConstBenefit(ctx, AuditInputSites, FinalSites,
                           AuditSampledEntries);
 #endif
+#ifdef EJIT_ASAN
+    captureAsanDrift(M, ctx, registry_);
+    if (ctx.asanMode)
+      emitAsanEntryChecks(M, ctx);
+#endif
     EJIT_DIAG_VERBOSE("pipeline done (Tier-2) func=%s key=0x%016lx",
                       ctx.fnName.c_str(), ctx.cacheKey);
     return;
@@ -484,6 +709,11 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
   auto FinalSites = collectPeriodConstSites(M, registry_);
   recordPeriodConstBenefit(ctx, AuditInputSites, FinalSites,
                         AuditSampledEntries);
+#endif
+#ifdef EJIT_ASAN
+  captureAsanDrift(M, ctx, registry_);
+  if (ctx.asanMode)
+    emitAsanEntryChecks(M, ctx);
 #endif
   EJIT_DIAG_VERBOSE("pipeline done func=%s key=0x%016lx", ctx.fnName.c_str(),
                     ctx.cacheKey);
@@ -921,6 +1151,10 @@ void EJitOptimizer::runStructFieldPass(
   for (const auto &Dim : ctx.dimensions)
     LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
   EJitStructFieldPass structField(registry_, BoundPointers, ctx.fnName, LocalPeriods);
+#ifdef EJIT_ASAN
+  structField.setAsanCapture(ctx.asanCapture);
+  structField.setAsanNoFoldLoads(ctx.asanMode);
+#endif
   structField.initFromModule(M);
   for (Function &F : M.functions())
     if (!F.isDeclaration()) {

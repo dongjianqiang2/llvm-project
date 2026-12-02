@@ -33,6 +33,26 @@ if(EJIT_DUMP_SUPPORT)
   target_compile_definitions(EJITTests PRIVATE EJIT_DUMP_SUPPORT)
 endif()
 
+# Worker-only substitution verifier tests: host-only build shape (no SRE
+# worker core pinning, no batched publish) mirroring the EJITTests gates above.
+if(EJIT_ASAN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND NOT EJIT_FREESTANDING AND NOT EJIT_CODE_POOL_BATCHED_PUBLISH AND
+   EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE STREQUAL "")
+  target_sources(EJITTests PRIVATE EJitAsanTest.cpp)
+  target_include_directories(EJITTests PRIVATE
+    "${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT")
+  # The test TU reads the same pacing knobs as the linked gate code; without
+  # these definitions it would silently fall back to the header defaults
+  # while the gate runs on the configured values.
+  target_compile_definitions(EJITTests PRIVATE
+    EJIT_ASAN_SCAN_INTERVAL=${EJIT_ASAN_SCAN_INTERVAL}
+    EJIT_ASAN_SCANS_PER_FUNCTION=${EJIT_ASAN_SCANS_PER_FUNCTION}
+    EJIT_ASAN_MAX_SLOTS=${EJIT_ASAN_MAX_SLOTS}
+    EJIT_ASAN_MAX_CORES=${EJIT_ASAN_MAX_CORES}
+    EJIT_ASAN_MAX_SITES=${EJIT_ASAN_MAX_SITES}
+    EJIT_ASAN_STEP_BUDGET=${EJIT_ASAN_STEP_BUDGET})
+endif()
+
 # The value-profile test sources are #ifdef EJIT_SRE_PGO_VALUE_PROFILE-gated,
 # matching the LLVMEJIT build; without these definitions they compile to empty
 # translation units.

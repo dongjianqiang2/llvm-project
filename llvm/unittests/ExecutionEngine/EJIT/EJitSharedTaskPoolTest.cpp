@@ -1053,6 +1053,35 @@ TEST_F(SharedTaskPoolTest, PgoBoundPointerIsReadOnlyDuringCompile) {
   EXPECT_EQ(Observer.lastRawPtr, nullptr);
 }
 
+#ifdef EJIT_ASAN
+TEST_F(SharedTaskPoolTest, AsanModeBaselinesSkipBatchStaging) {
+  EJitSharedTaskPool owner;
+  BatchPublishCtx Batch;
+  PublishObserver Observer;
+  EJitCoreId::setCurrentForTest(0);
+  owner.bind(state_.get());
+  owner.setCompiler(&mockBatchCompile, &Batch);
+  owner.setPublishCallback(&PublishObserver::notify, &Observer);
+  owner.setCodeBatchCallbacks(&mockBatchReady, &mockBatchFlush, &Batch);
+  owner.setAsanCallbacks(&mockBatchCompile, nullptr, &Batch);
+  owner.setMode(EJitCompileMode::Async);
+  ASSERT_EQ(owner.init(), EJitSharedTaskPool::InitResult::BecameOwner);
+
+  ASSERT_EQ(owner.compileOrGet(2, nullptr, 0, nullptr).status,
+            EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(owner.pollOne());
+  // ASAN mode compiles every request as a plain Baseline with no explicit
+  // publication to flush the batch on, so the request must compile (and
+  // publish) immediately instead of staging.
+  ASSERT_EQ(Batch.compileOrder.size(), 1u);
+  ASSERT_EQ(owner.pendingPublishCount(), 0u);
+  auto hit = owner.compileOrGet(2, nullptr, 0, nullptr);
+  ASSERT_EQ(hit.status, EJitCompileOrGetStatus::CacheHit);
+  if (hit.hasReadToken)
+    owner.releaseRead(hit.bucketIndex);
+}
+#endif
+
 //===----------------------------------------------------------------------===//
 // 6/ Cross-core dedup: same key submitted by two cores compiles once.
 //===----------------------------------------------------------------------===//

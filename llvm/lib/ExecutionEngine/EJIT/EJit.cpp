@@ -13,6 +13,9 @@
 #include "llvm/ExecutionEngine/EJIT/EJitRegistryEntry.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
 #include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPool.h"
+#ifdef EJIT_ASAN
+#include "EJitAsanState.h"
+#endif
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
 #include "llvm/ExecutionEngine/EJIT/EJitVpCollector.h"
 #endif
@@ -275,6 +278,17 @@ EJit::EJit(const Config &config) : config_(config) {
       reinterpret_cast<void *>(&ejit_vp_record_scalar));
 #endif
 
+#ifdef EJIT_ASAN
+  // EJIT-ASAN entry-instrumentation hooks: the emitted entry stubs inside
+  // specialized code call these from whichever core executes the function
+  // (same-image same-VA precondition as the value-profiling hooks above).
+  compileDriver_->registerSymbol(
+      "__ejit_asan_gate", reinterpret_cast<void *>(&__ejit_asan_gate));
+  compileDriver_->registerSymbol(
+      "__ejit_asan_mismatch",
+      reinterpret_cast<void *>(&__ejit_asan_mismatch));
+#endif
+
   // Freeze registration before starting the shared worker. Off neither attaches
   // to the shared state nor constructs an ORC engine.
   if (!initFailed_) {
@@ -316,8 +330,10 @@ EJit::EJit(const Config &config) : config_(config) {
         EJIT_DIAG("taskpool async init complete: worker running");
         // PGO and the default-off profile audit share the temporary
         // Instrumented-tier hit window. Audit-only mode publishes ordinary
-        // Baseline code after collecting the window.
-        if (config_.enablePgo || config_.enableProfileAudit) {
+        // Baseline code after collecting the window. ASAN mode has
+        // priority: it never arms the tier flow.
+        if ((config_.enablePgo || config_.enableProfileAudit) &&
+            !config_.enableAsan) {
           constexpr uint32_t kDefaultPgoThreshold = 64;
           compileDriver_->sharedTaskPool()->setPgoEnabled(
               true, kDefaultPgoThreshold);
