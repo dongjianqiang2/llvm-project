@@ -16,6 +16,8 @@ __attribute__((ejit_group("static"))) struct CellConfig g_boardCfg;
 __attribute__((ejit_group("grp"))) struct CellConfig g_groupCfg[8];
 // CHECK-DAG: @g_ptrCfg = {{.*}} !ejit.metadata
 __attribute__((ejit_group("grp"))) struct CellConfig *g_ptrCfg;
+// CHECK-DAG: @g_staticPtrCfg = {{.*}} !ejit.metadata
+__attribute__((ejit_group("static"))) struct CellConfig *g_staticPtrCfg;
 
 // CHECK: define {{.*}} @jit_entry({{.*}} !ejit.metadata
 __attribute__((ejit_entry))
@@ -35,6 +37,7 @@ void lc_func(__attribute__((ejit_dim("grp"))) int cellIdx) {
 // CHECK-DAG: !{!"ejit_group", !"static"}
 // CHECK-DAG: !{!"ejit_group_indexed", !"grp", i32 8}
 // CHECK-DAG: !{!"ejit_group_indexed", !"grp", i32 0}
+// CHECK-DAG: !{!"ejit_group_indexed", !"static", i32 0}
 // CHECK-DAG: !{!"ejit_entry"}
 // CHECK-DAG: !{!"ejit_dim", !"grp", i32 0}
 // CHECK-DAG: !{!"ejit_guard", !"grp"}

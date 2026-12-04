@@ -1,6 +1,7 @@
 //===-- EJitRuntime.cpp - EmbeddedJIT C Runtime API -----------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/ExecutionEngine/EJIT/EJit.h"
@@ -15,6 +16,7 @@
 #include "llvm/ExecutionEngine/EJIT/EJitRegistryEntry.h" // ejit_reg_entry_t layout
 #include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitTaskPoolTypes.h" // EJitDimPair layout
+#include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
 // Build-time-generated: EJIT_GIT_COMMIT / EJIT_GIT_BRANCH (git HEAD of the
 // llvm-project source tree). Lives in the LLVMEJIT build directory.
 #include "EJitVersion.h"
@@ -135,8 +137,13 @@ static_assert(std::is_standard_layout<ejit_config_t>::value,
 
 // Shared init implementation for ejit_init / ejit_init_pgo. \p forcePgo forces
 // the online-PGO auto-trigger on regardless of the (unversioned) config.
-static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo) {
+static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo,
+                                  bool preserveDimensions = false) {
   if (gEJIT) {
+    if (gEJIT->preservesDimensions() != preserveDimensions) {
+      EJIT_DIAG("init rejected: dimension preservation policy differs");
+      return EJIT_ERR_INVALID_PARAM;
+    }
     EJIT_DIAG("already initialized, returning OK");
     return EJIT_OK;
   }
@@ -157,6 +164,8 @@ static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo) {
 #endif
   if (forcePgo)
     cfg.enablePgo = true;
+  cfg.preserveDimensions = preserveDimensions;
+  cfg.enableVersionHashes = preserveDimensions;
 
   gEJIT = new (std::nothrow) EJit(cfg);
   if (!gEJIT) {
@@ -179,9 +188,10 @@ static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo) {
   }
 
   bindDumpSharedStateFromRuntime();
-  EJIT_DIAG("initialized: mode=%d opt=%d pgo=%d static_registry=%d",
-            (int)cfg.compileMode, (int)cfg.optLevel, (int)cfg.enablePgo,
-            (int)cfg.forceStaticRegistry);
+  EJIT_DIAG(
+      "initialized: mode=%d opt=%d pgo=%d static_registry=%d preserved_dims=%d",
+      (int)cfg.compileMode, (int)cfg.optLevel, (int)cfg.enablePgo,
+      (int)cfg.forceStaticRegistry, (int)cfg.preserveDimensions);
   return EJIT_OK;
 }
 
@@ -194,6 +204,47 @@ ejit_status_t ejit_init(const ejit_config_t *config) {
 ejit_status_t ejit_init_pgo(const ejit_config_t *config) {
   return ejitInitImpl(config, /*forcePgo=*/true);
 }
+
+ejit_status_t ejit_init_pgo_preserved(const ejit_config_t *config) {
+  return ejitInitImpl(config, /*forcePgo=*/true, /*preserveDimensions=*/true);
+}
+
+int ejit_version_hash_enable(int enabled) {
+  return configureVersionHashes(enabled != 0) ? 0 : -1;
+}
+
+void ejit_print_version_hashes(const char *name, uint32_t start,
+                               uint32_t limit) {
+  printVersionHashes(name, start, limit);
+}
+
+void ejit_print_version_hash_summary(const char *name) {
+  printVersionHashSummary(name);
+}
+
+void ejit_version_hash_reset(void) { resetVersionHashes(); }
+
+int ejit_fold_snapshot_config(int enabled, uint64_t budget_bytes) {
+  uint64_t Budget = budget_bytes ? budget_bytes : DefaultFoldSnapshotBudget;
+  if (Budget < 1024 || Budget > 1024ull * 1024 * 1024)
+    return -1;
+  if (enabled && !configureVersionHashes(true))
+    return -1;
+  return configureFoldSnapshots(enabled != 0, Budget) ? 0 : -1;
+}
+void ejit_fold_snapshot_reset(void) { resetFoldSnapshots(); }
+void ejit_print_fold_snapshot_summary(const char *name) {
+  printFoldSnapshotSummary(name);
+}
+void ejit_print_fold_snapshot_diff(const char *name, uint32_t start,
+                                  uint32_t limit) {
+  printFoldSnapshotDifferences(name, start, limit);
+}
+void ejit_print_fold_snapshot_values(const char *name, uint32_t start,
+                                    uint32_t limit) {
+  printFoldSnapshotValues(name, start, limit);
+}
+
 
 void ejit_shutdown(void) {
   EJIT_DIAG("shutting down");

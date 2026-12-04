@@ -11,9 +11,9 @@
 #include "llvm/ExecutionEngine/EJIT/EJitLinkDiagPlugin.h"
 #include "llvm/ExecutionEngine/EJIT/EJitLinkOptimizationPlugin.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
-#include "llvm/Transforms/EmbeddedJIT/EJitFreeDim.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
+#include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
 #include "llvm/ExecutionEngine/Orc/Core.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
@@ -30,6 +30,7 @@
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/EmbeddedJIT/EJitFreeDim.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include <cstdlib>
 #include <cstring>
@@ -164,6 +165,7 @@ static void isolateSpecializationEntry(Module &M, StringRef EntryName) {
 }
 
 struct EJitOrcEngine::Impl {
+  bool ownsVersionHashCapture = false;
 #ifdef EJIT_SRE_CODE_POOL
   /// Final Baseline/Tier-2 code stays near AOT .text; temporary instrumented
   /// Tier-1 code uses the previous dynamic SRE allocation path. Both outlive
@@ -687,7 +689,10 @@ bool printDumpedModule(const char *) { return false; }
 } // namespace llvm
 
 EJitOrcEngine::EJitOrcEngine() : P(std::make_unique<Impl>()) {}
-EJitOrcEngine::~EJitOrcEngine() = default;
+EJitOrcEngine::~EJitOrcEngine() {
+  if (P->ownsVersionHashCapture)
+    releaseAutomaticVersionHashes();
+}
 
 Expected<std::unique_ptr<EJitOrcEngine>>
 EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
@@ -700,6 +705,12 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
                     config.dumpJITDir.empty() ? "(off)"
                                               : config.dumpJITDir.c_str());
   auto engine = std::unique_ptr<EJitOrcEngine>(new EJitOrcEngine());
+  if (config.enableVersionHashes) {
+    if (!acquireAutomaticVersionHashes())
+      return make_error<StringError>("version hash storage allocation failed",
+                                     inconvertibleErrorCode());
+    engine->P->ownsVersionHashCapture = true;
+  }
   engine->P->periodReg = &periodReg;
   engine->P->runtimeState = &runtimeState;
 #ifdef EJIT_DUMP_SUPPORT
@@ -814,6 +825,10 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
           &engine->P->J->getObjLinkingLayer()))
     OLL->addPlugin(std::make_shared<EJitLinkDiagPlugin>());
 
+  if (auto *OLL = dyn_cast<orc::ObjectLinkingLayer>(
+          &engine->P->J->getObjLinkingLayer()))
+    addVersionHashPlugin(*OLL);
+
   // Override the default error reporter (logErrorsToStdErr → errs() →
   // raw_fd_ostream) with a bare-metal-safe version using EJIT_DIAG.  On
   // SRE / bare-metal the default reporter crashes because raw_fd_ostream
@@ -827,7 +842,7 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
   // Create persistent optimizer — analysis managers are registered once here
   // and reused across compilations (cleared between runs).
   engine->P->optimizer = std::make_unique<EJitOptimizer>(
-      periodReg, engine->P->optimizerTM.get());
+      periodReg, config.preserveDimensions, engine->P->optimizerTM.get());
 
   // Register all known global variable addresses from the PeriodArrayRegistry
   // so that external global references in any loaded bitcode module resolve
@@ -858,12 +873,14 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
       [engine = engine.get()](orc::ThreadSafeModule TSM,
                               orc::MaterializationResponsibility &R)
           -> Expected<orc::ThreadSafeModule> {
-        TSM.withModuleDo([engine](Module &M) {
+        TSM.withModuleDo([engine, &R](Module &M) {
           LLVM_DEBUG(dbgs() << "ejit-orc-engine: JIT transform on "
                             << M.getName() << "\n");
           const SpecializationContext *ctx = engine->P->activeCtx;
-          if (!ctx)
+          if (!ctx) {
+            discardPendingVersionIR(R.getTargetJITDylib().getName());
             return;
+          }
 
 #ifdef EJIT_DUMP_SUPPORT
           // Dump pre-optimization IR (before the JIT pipeline runs).
@@ -879,6 +896,7 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
 #endif
 
           engine->P->optimizer->runPipeline(M, *ctx);
+          captureVersionIR(M, *ctx, R.getTargetJITDylib().getName());
 
 #ifdef EJIT_DUMP_SUPPORT
           // Dump post-optimization IR.
@@ -1103,6 +1121,7 @@ Error EJitOrcEngine::loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
   // would be needed for reclaimable memory managers (§5 JD lifecycle).
   auto it = P->specDylibs.find(cacheKey);
   if (it != P->specDylibs.end()) {
+    discardPendingVersionIR(it->second->getName());
     if (auto Err = P->J->getExecutionSession().removeJITDylib(*it->second))
       EJIT_DIAG("loadBitcode key=0x%016lx: remove stale JD FAILED: %s",
                 cacheKey, toString(std::move(Err)).c_str());
@@ -1115,7 +1134,8 @@ Error EJitOrcEngine::loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
           : P->activeCtx && P->activeCtx->tier == CompileTier::PGOUse ? "t2"
                                                                       : "base";
   auto JDOrErr = P->J->createJITDylib("spec_" + std::string(TierTag) + "_" +
-                                      std::to_string(cacheKey));
+                                      std::to_string(cacheKey) + "_attempt_" +
+                                      std::to_string(nextVersionCodeAttempt()));
   if (!JDOrErr) {
     EJIT_DIAG("loadBitcode FAIL key=0x%016lx: create JITDylib error", cacheKey);
     return JDOrErr.takeError();
@@ -1228,6 +1248,7 @@ Expected<void *> EJitOrcEngine::lookup(uint64_t cacheKey,
 
   auto addr = P->J->lookup(*it->second, name);
   if (!addr) {
+    failPendingVersionIR(it->second->getName());
     EJIT_DIAG("lookup FAIL key=0x%016lx name=%s: symbol not found", cacheKey,
               name.c_str());
     return addr.takeError();

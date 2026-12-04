@@ -1,0 +1,124 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#ifndef LLVM_LIB_EXECUTIONENGINE_EJIT_EJITFIELDFOLDUTILS_H
+#define LLVM_LIB_EXECUTIONENGINE_EJIT_EJITFIELDFOLDUTILS_H
+
+#include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
+#include "llvm/ADT/APInt.h"
+
+namespace llvm::ejit::fieldfold {
+bool isStaticPeriodRoot(const GlobalVariable &GV, const GVPeriodInfo &Info);
+
+struct PreservedPointerWitness {
+  const AssumedArgMap &dimensions;
+  const SmallVectorImpl<std::pair<std::string, uint8_t>> &instances;
+  const Value *root = nullptr;
+  uintptr_t address = 0;
+  const DenseMap<const Value *, const Value *> *pointerInputs = nullptr;
+  const char **rejection = nullptr;
+  const Function *entry = nullptr;
+};
+
+inline constexpr unsigned kMaxPhiWitnesses = 16;
+inline constexpr unsigned kMaxPhiWitnessNodes = 64;
+
+Function *getDirectCallee(CallBase &CB);
+
+std::optional<APInt>
+evalWithAssumed(const Value *V, const EJitFreeDimAssumptions &Assumed,
+                unsigned Depth);
+
+MDNode *getBoundArgumentMetadata(const Function &F, unsigned ArgIndex);
+
+bool isPeriodConstLoad(const LoadInst *LI,
+                           const PeriodConstOffsetMap &periodConstFieldMap,
+                           const DataLayout &DL,
+                           const EJitFreeDimAssumptions &Assumed);
+
+bool
+isBoundPeriodConstLoad(LoadInst *LI, const AssumedArgMap &BoundArguments,
+                    ArrayRef<std::pair<uint64_t, uint64_t>> PeriodConstFields,
+                    const DataLayout &DL,
+                    const EJitFreeDimAssumptions &Assumed);
+
+bool hasAbsoluteAddressContract(const Function &F,
+                                       StringRef PeriodName);
+
+std::optional<APInt>
+getAbsoluteTarget(const Value *Ptr, const DataLayout &DL,
+                  const EJitFreeDimAssumptions &Assumed,
+                  bool *UsedAssumption = nullptr,
+                  const PreservedPointerWitness *Witness = nullptr);
+
+bool absoluteRangeContains(uintptr_t Base, uint64_t ObjectSize,
+                                  uintptr_t Target, uint64_t AccessSize,
+                                  uint64_t &Relative);
+
+bool
+absoluteGEPChainFitsObject(const Value *Ptr, const DataLayout &DL,
+                           const EJitFreeDimAssumptions &Assumed,
+                           uintptr_t ObjectBase, uint64_t ObjectSize,
+                           const PreservedPointerWitness *Witness = nullptr);
+
+const uint8_t *findPeriodAbsoluteAddress(
+    LoadInst *LI, const Function &F, const GVPeriodMap &gvMap,
+    const PeriodConstOffsetMap &periodConstFieldMap, PeriodArrayRegistry &reg,
+    const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
+    const PreservedPointerWitness *Witness = nullptr);
+
+Constant *tryReplacePeriodAbsoluteAddress(
+    LoadInst *LI, const Function &F, const GVPeriodMap &gvMap,
+    const PeriodConstOffsetMap &periodConstFieldMap, PeriodArrayRegistry &reg,
+    const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
+    const PreservedPointerWitness *Witness = nullptr);
+
+Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
+                                       uint64_t Offset, Type *Ty,
+                                       const DataLayout &DL);
+
+bool collectPhiWitnesses(
+    const Value *V, SmallPtrSetImpl<const Value *> &Active,
+    SmallPtrSetImpl<const Value *> &Visited,
+    SmallVectorImpl<const PHINode *> &Phis, unsigned &Witnesses,
+    unsigned Depth = 0);
+
+Constant *
+tryReplacePeriodPointerBase(LoadInst *LI, const GVPeriodMap &gvMap,
+                            PeriodArrayRegistry &reg, const DataLayout &DL);
+
+Constant *tryReplaceBoundPointer(LoadInst *LI, const uint8_t *Data,
+                                        uint32_t Size,
+                                        const AssumedArgMap &BoundArguments,
+                                        const DataLayout &DL,
+                                        const EJitFreeDimAssumptions &Assumed);
+
+Constant *
+tryReplaceDirectGV(LoadInst *LI, const GlobalVariable *GV,
+                   const GVPeriodMap &gvMap, PeriodArrayRegistry &reg,
+                   const DataLayout &DL);
+
+Constant *
+tryReplaceDirectGEP(LoadInst *LI, const Value *PtrOp, const GVPeriodMap &gvMap,
+                    const PeriodConstOffsetMap &Fields, PeriodArrayRegistry &reg,
+                    const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
+                    const StringMap<uint8_t> *LocalPeriods);
+
+Constant *
+tryReplaceIndirect(LoadInst *LI, const Value *PtrOp,
+                   const GVPeriodMap &gvMap, PeriodArrayRegistry &reg,
+                   const DataLayout &DL);
+
+Constant *tryReplacePhiWitness(
+    LoadInst *LI, const GVPeriodMap &Globals, const PeriodConstOffsetMap &Fields,
+    PeriodArrayRegistry &Registry, const DataLayout &DL,
+    const EJitFreeDimAssumptions &Assumed,
+    const StringMap<uint8_t> *LocalPeriods);
+
+void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
+                              PeriodArrayRegistry &reg, const DataLayout &DL,
+                              const EJitFreeDimAssumptions &Assumed);
+} // namespace llvm::ejit::fieldfold
+
+#endif

@@ -64,6 +64,7 @@ public:
 
   // Configuration
   CompileMode getCompileMode() const { return config_.compileMode; }
+  bool preservesDimensions() const { return config_.preserveDimensions; }
   void setOptimizationLevel(OptimizationLevel level);
   OptimizationLevel getOptimizationLevel() const;
 

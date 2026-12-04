@@ -22,6 +22,14 @@ add_llvm_unittest(EJITTests
   EJitPhiWitnessTest.cpp
   EJitLinkOptimizationPluginTest.cpp
   EJitPgoTest.cpp
+  EJitPreservedDimsTest.cpp
+  EJitPreservedPointerTest.cpp
+  EJitPreservedAddressTest.cpp
+  EJitTaskPoolTypesTest.cpp
+  EJitVersionHashesTest.cpp
+  EJitFoldSnapshotTest.cpp
+  EJitFoldSnapshotDiagnosticsTest.cpp
+  EJitVersionCodeHashTest.cpp
   EJitVpMergeTest.cpp
   EJitVpScalarSpecTest.cpp
   EJitVpPipelineTest.cpp
@@ -29,6 +37,12 @@ add_llvm_unittest(EJITTests
   PARTIAL_SOURCES_INTENDED
   )
 
+# These test objects call bitcode, JITLink, transform and native target APIs
+# directly; a dependency of libLLVMEJIT.so is not a direct executable input.
+if(BUILD_SHARED_LIBS)
+  llvm_config(EJITTests BitReader BitWriter ipo JITLink ScalarOpts
+    TransformUtils Vectorize native nativecodegen)
+endif()
 if(EJIT_DUMP_SUPPORT)
   target_compile_definitions(EJITTests PRIVATE EJIT_DUMP_SUPPORT)
 endif()

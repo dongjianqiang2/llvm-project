@@ -167,6 +167,32 @@ ejit_status_t ejit_init(const ejit_config_t *config);
 /// with LLVMProfileData + LLVMInstrumentation (a build without PGO support
 /// treats this as ejit_init). PGO is off for plain ejit_init().
 ejit_status_t ejit_init_pgo(const ejit_config_t *config);
+
+/// Independent online PGO with dimension arguments preserved. Enables bounded
+/// worker-local IR/machine-code hashes; does not enable version sharing.
+ejit_status_t ejit_init_pgo_preserved(const ejit_config_t *config);
+/// Call on the compiler core. Enable before compilation; zero stops capture.
+int ejit_version_hash_enable(int enabled);
+/// Print version records, not functions. Null/"*" selects all names.
+/// Start is a raw record index; limit 0 prints all remaining captured records.
+void ejit_print_version_hashes(const char *name, uint32_t start,
+                               uint32_t limit);
+void ejit_print_version_hash_summary(const char *name);
+/// Clear diagnostic records only. In-flight callbacks from before reset expire.
+void ejit_version_hash_reset(void);
+
+/// Compiler-core diagnostic capture only; disabled by default. Configure before
+/// compiling T2. budget_bytes=0 selects 64 MiB. Configuration/reset clears only
+/// snapshots, never code or PGO state. Returns 0 on success, -1 on invalid budget.
+int ejit_fold_snapshot_config(int enabled, uint64_t budget_bytes);
+void ejit_fold_snapshot_reset(void);
+/// T2 linked-artifact sharing, not publication or execution coverage.
+void ejit_print_fold_snapshot_summary(const char *name);
+/// Null/"*" selects all entries. start is a raw version row; limit=0 prints all.
+void ejit_print_fold_snapshot_diff(const char *name, uint32_t start, uint32_t limit);
+void ejit_print_fold_snapshot_values(const char *name, uint32_t start,
+                                     uint32_t limit);
+
 void ejit_shutdown(void);
 
 // Symbol registration for bare-metal (no dlsym)

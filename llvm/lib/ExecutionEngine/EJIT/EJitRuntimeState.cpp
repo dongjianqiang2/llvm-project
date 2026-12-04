@@ -2,6 +2,7 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
+#include <algorithm>
 #include <cassert>
 #include <limits>
 #include <mutex>
@@ -24,6 +25,51 @@ const PointerPeriodBounds *
 PeriodArrayRegistry::getPointerPeriodBounds(const std::string &varName) const {
   auto It = pointerBounds_.find(varName);
   return It == pointerBounds_.end() ? nullptr : &It->second;
+}
+
+bool PeriodArrayRegistry::isWithinExplicitPointerBounds(const void *Base,
+                                                        uintptr_t Address,
+                                                        uint64_t Bytes,
+                                                        bool IncludeOnePast) const {
+  const uintptr_t Start = reinterpret_cast<uintptr_t>(Base);
+  for (const auto &[Name, Bounds] : pointerBounds_) {
+    uintptr_t First = reinterpret_cast<uintptr_t>(Bounds.base);
+    if (Start < First || Start > First + Bounds.size ||
+        (!IncludeOnePast && Start == First + Bounds.size))
+      continue;
+    if (Address < First || Bytes > Bounds.size ||
+        Address - First > Bounds.size - Bytes)
+      return false;
+  }
+  return true;
+}
+
+std::optional<PointerPeriodBounds>
+PeriodArrayRegistry::resolvePointerPointeeBounds(const void *Pointee) const {
+  if (!Pointee)
+    return std::nullopt;
+  uintptr_t Address = reinterpret_cast<uintptr_t>(Pointee);
+  uintptr_t Begin = 0, End = std::numeric_limits<uintptr_t>::max();
+  bool Explicit = false;
+  for (const auto &Item : pointerBounds_) {
+    const auto &Bounds = Item.second;
+    uintptr_t First = reinterpret_cast<uintptr_t>(Bounds.base);
+    uintptr_t Last = First + Bounds.size;
+    if (Address < First || Address > Last)
+      continue;
+    Explicit = true;
+    Begin = std::max(Begin, First);
+    End = std::min(End, Last);
+  }
+  if (Explicit)
+    return PointerPeriodBounds{reinterpret_cast<const void *>(Begin), End - Begin};
+  if (!allocationSizeLookup_.callback)
+    return std::nullopt;
+  uint64_t Size =
+      allocationSizeLookup_.callback(Pointee, allocationSizeLookup_.context);
+  if (!Size || Size > std::numeric_limits<uintptr_t>::max() - Address)
+    return std::nullopt;
+  return PointerPeriodBounds{Pointee, Size};
 }
 
 std::optional<PointerPeriodBounds>

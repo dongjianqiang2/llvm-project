@@ -95,9 +95,15 @@ enum class CompileTier : uint8_t {
   PGOUse = 2, ///< Tier-2: specialize + PGOInstrumentationUse(profile) + opts.
 };
 
+struct EJitFoldSnapshot;
 struct SpecializationContext {
   std::string fnName;
   uint64_t cacheKey = 0;
+  std::string diagnosticSource;
+  uint32_t diagnosticGeneration = 0;
+  SmallVector<uint32_t, 4> diagnosticVersions;
+  mutable std::shared_ptr<EJitFoldSnapshot> foldSnapshot;
+  mutable uint64_t diagnosticSnapshotEpoch = 0;
   struct DimInfo {
     std::string periodName;
     uint8_t cellIdx;

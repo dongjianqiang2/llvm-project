@@ -15,6 +15,7 @@
 #define LLVM_EXECUTIONENGINE_EJIT_EJITCOMMON_H
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/ExecutionEngine/EJIT/EJitBoundPtr.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -49,6 +50,8 @@
 
 namespace llvm {
 namespace ejit {
+
+constexpr StringLiteral kEJitStaticPeriod = "static";
 
 //===----------------------------------------------------------------------===//
 // Metadata kind names

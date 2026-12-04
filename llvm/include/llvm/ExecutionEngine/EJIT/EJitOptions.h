@@ -38,6 +38,9 @@ struct Config {
   /// (~640 KB stripped runtime, P0-1) is incurred whenever the PGO component
   /// libs are linked, regardless of this flag; this flag only gates behavior.
   bool enablePgo = false;
+  /// Keep dimension arguments live; specialize only authorized load results.
+  bool preserveDimensions = false;
+  bool enableVersionHashes = false;
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
   /// Build-option-gated runtime sampling. This reuses the temporary
   /// instrumented tier but does not require profile-guided optimization.
@@ -46,6 +49,16 @@ struct Config {
   bool enableProfileAudit = false;
 #endif
 };
+
+/// The worker compiles for every attached peer. Preserve the original digest
+/// for ordinary mode; diagnostic collection does not affect compatibility.
+inline uint64_t sharedCompilePolicyFingerprint(uint64_t Functions,
+                                               uint64_t Lifecycles,
+                                               const Config &Cfg) {
+  const uint64_t Legacy = Functions * 0x9e3779b97f4a7c15ULL ^ Lifecycles;
+  constexpr uint64_t PreservedTag = 0x505245535F44494DULL; // "PRES_DIM"
+  return Cfg.preserveDimensions ? Legacy ^ PreservedTag : Legacy;
+}
 
 } // namespace ejit
 } // namespace llvm

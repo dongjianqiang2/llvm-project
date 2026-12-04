@@ -1834,6 +1834,9 @@ attributes #0 = { "target-features"="+sve2,-neon" }
       Engine->loadBitcodeModule(Bitcode, Spec.cacheKey, Spec.fnName)));
   auto FnOrErr = Engine->lookup(Spec.cacheKey, Spec.fnName);
   ASSERT_TRUE(static_cast<bool>(FnOrErr));
+#ifdef EJIT_CODE_POOL_BATCHED_PUBLISH
+  ASSERT_FALSE(errorToBool(Engine->flushPendingCode()));
+#endif
   Engine->setActiveContext(nullptr);
 
   int32_t Src[64], Dst[64];
