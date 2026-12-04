@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJit.h"
+#include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
 #include "llvm/ExecutionEngine/EJIT/EJitCommon.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/ExecutionEngine/EJIT/EJitFuncRegistry.h"
@@ -39,6 +40,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Testing/Support/SupportHelpers.h"
+#include "llvm/TargetParser/Host.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "gtest/gtest.h"
 #include <algorithm>
@@ -190,7 +192,9 @@ TEST(EJitOrcEngine, NestedEntryResolvesThroughRegisteredWrapper) {
   {
     LLVMContext Ctx;
     Module M("nested_entries", Ctx);
-    M.setTargetTriple(Triple("x86_64-unknown-linux-gnu"));
+    // This test executes the generated function, so its IR must target the
+    // host running the test rather than assuming an x86_64 build machine.
+    M.setTargetTriple(Triple(sys::getDefaultTargetTriple()));
     auto *I32 = Type::getInt32Ty(Ctx);
     auto *FT = FunctionType::get(I32, {I32}, false);
     auto EntryMD = [&]() {
@@ -236,6 +240,9 @@ TEST(EJitOrcEngine, NestedEntryResolvesThroughRegisteredWrapper) {
       Engine->loadBitcodeModule(Bitcode, Ctx.cacheKey, Ctx.fnName)));
   auto FnOrErr = Engine->lookup(Ctx.cacheKey, Ctx.fnName);
   ASSERT_TRUE(static_cast<bool>(FnOrErr));
+#ifdef EJIT_CODE_POOL_BATCHED_PUBLISH
+  ASSERT_FALSE(errorToBool(Engine->flushPendingCode()));
+#endif
   Engine->setActiveContext(nullptr);
 
   using FnTy = int (*)(int);
@@ -251,6 +258,9 @@ TEST(EJitOrcEngine, NestedEntryResolvesThroughRegisteredWrapper) {
       Engine->loadBitcodeModule(Bitcode, Ctx.cacheKey, Ctx.fnName)));
   FnOrErr = Engine->lookup(Ctx.cacheKey, Ctx.fnName);
   ASSERT_TRUE(static_cast<bool>(FnOrErr));
+#ifdef EJIT_CODE_POOL_BATCHED_PUBLISH
+  ASSERT_FALSE(errorToBool(Engine->flushPendingCode()));
+#endif
   Engine->setActiveContext(nullptr);
   Fn = reinterpret_cast<FnTy>(*FnOrErr);
   EXPECT_EQ(Fn(5), 6);
@@ -288,6 +298,14 @@ struct EJitOptimizerTestAccess : EJitOptimizer {
 };
 } // namespace ejit
 } // namespace llvm
+
+// ejit_status_t values mirrored locally. EJitError::code is a plain int that
+// stores ejit_status_t codes (see EJitRuntime.h). The C header is not included
+// here because it conflicts with the local extern "C" test declarations further
+// down (which intentionally use a private signature for the C API).
+static constexpr int kEjitStatusOk = 0;             // EJIT_OK
+static constexpr int kEjitStatusInvalidParam = -1;  // EJIT_ERR_INVALID_PARAM
+static constexpr int kEjitStatusCompileFailed = -3; // EJIT_ERR_COMPILE_FAILED
 
 //===----------------------------------------------------------------------===//
 // EJitRegistrationStore tests (T3-08)
@@ -836,6 +854,73 @@ TEST(EJit, TaskpoolRegistrationFrozenAfterConstruction) {
   EXPECT_EQ(ejit.getRegistry().getArrays("frozen_period"), nullptr);
 }
 
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+TEST(EJit, PublicSymbolRegistrationFollowsFreezeContract) {
+  int OriginalValue = 7;
+  int ReplacementValue = 9;
+  const char *Symbol = "public_registration_contract_value";
+  EJitRegistrationStore::instance().registerSymbol(Symbol, &OriginalValue);
+  EJit ejit(Config{});
+  ASSERT_FALSE(ejit.initFailed());
+  ASSERT_NE(ejit.compileDriver(), nullptr);
+  const size_t Before =
+      ejit.compileDriver()->stagedUserSymbolCountForTest();
+
+  std::string Bitcode;
+  {
+    LLVMContext Ctx;
+    Module M("public_registration_contract", Ctx);
+    auto *I32 = Type::getInt32Ty(Ctx);
+    auto *Value = new GlobalVariable(M, I32, false,
+        GlobalValue::ExternalLinkage, nullptr, Symbol);
+    auto *F = Function::Create(FunctionType::get(I32, false),
+        GlobalValue::ExternalLinkage, "read_public_binding", M);
+    F->setMetadata(MD_EJIT_METADATA,
+                   MDNode::get(Ctx, {MDNode::get(
+                       Ctx, MDString::get(Ctx, TAG_EJIT_ENTRY))}));
+    IRBuilder<> B(BasicBlock::Create(Ctx, "entry", F));
+    B.CreateRet(B.CreateLoad(I32, Value));
+    raw_string_ostream OS(Bitcode);
+    WriteBitcodeToFile(M, OS);
+  }
+  using ReadValue = int (*)();
+  ReadValue Published = nullptr;
+  auto CompileAndRead = [&](uint64_t Key) {
+    ASSERT_TRUE(ejit.compileDriver()->ensureJitEngine());
+    auto *Engine = ejit.compileDriver()->getJitEngine();
+    SpecializationContext Ctx;
+    Ctx.fnName = "read_public_binding";
+    Ctx.cacheKey = Key;
+    Engine->setActiveContext(&Ctx);
+    auto LoadError = Engine->loadBitcodeModule(Bitcode, Key, Ctx.fnName);
+    if (LoadError) {
+      Engine->setActiveContext(nullptr);
+      FAIL() << toString(std::move(LoadError));
+    }
+    auto Fn = Engine->lookup(Key, Ctx.fnName);
+    Engine->setActiveContext(nullptr);
+    if (!Fn)
+      FAIL() << toString(Fn.takeError());
+#ifdef EJIT_CODE_POOL_BATCHED_PUBLISH
+    auto FlushError = Engine->flushPendingCode();
+    if (FlushError)
+      FAIL() << toString(std::move(FlushError));
+#endif
+    Published = reinterpret_cast<ReadValue>(*Fn);
+    EXPECT_EQ(Published(), OriginalValue);
+  };
+
+  ASSERT_TRUE(ejit.registrationFrozen());
+  CompileAndRead(0xc101);
+  ASSERT_NE(Published, nullptr);
+  auto OriginalCode = Published;
+  ejit.registerSymbol(Symbol, &ReplacementValue);
+  EXPECT_EQ(ejit.compileDriver()->stagedUserSymbolCountForTest(), Before);
+  CompileAndRead(0xc102);
+  EXPECT_EQ(OriginalCode(), OriginalValue);
+}
+#endif // EJIT_SRE_TASKPOOL_TESTING
+
 //===----------------------------------------------------------------------===//
 // C API tests with runtime-dynamic cellIdx (T3-21)
 //===----------------------------------------------------------------------===//
@@ -1076,6 +1161,13 @@ TEST(EJitCApiTaskpool, MissingRegistrationFixupsAreSkipped) {
 // ejit_init; post-init register_* calls are rejected and mutate nothing.
 TEST(EJitCApiTaskpool, RegistrationFrozenAfterInit) {
   resetTaskpoolRegState();
+  int PreInitSymbol = 7;
+  ejit_register_symbol("pre_init_symbol", &PreInitSymbol);
+  auto Staged = EJitRegistrationStore::instance().consume();
+  ASSERT_EQ(Staged.userSymbols.size(), 1u);
+  EXPECT_EQ(Staged.userSymbols[0].name, "pre_init_symbol");
+  EXPECT_EQ(Staged.userSymbols[0].addr, &PreInitSymbol);
+  ejit_register_symbol("pre_init_symbol", &PreInitSymbol);
   ASSERT_EQ(ejit_init(nullptr), EJIT_OK_C);
   // A period registered AFTER init is rejected (frozen): the name is therefore
   // not a registered period, so activate cannot find it.
@@ -1083,9 +1175,17 @@ TEST(EJitCApiTaskpool, RegistrationFrozenAfterInit) {
   ejit_register_period_array("post_period", "arr", arr, 8); // frozen no-op
   EXPECT_NE(ejit_activate("post_period", 0), EJIT_OK_C);
   EXPECT_FALSE(ejit_is_active("post_period", 0));
+  auto PeriodError = EJitRegistrationStore::instance().consumeError();
+  EXPECT_EQ(PeriodError.code, kEjitStatusInvalidParam);
+  EXPECT_EQ(PeriodError.funcName, "post_period");
   // Bitcode / static-var registration after init is likewise frozen (no crash,
   // no mutation). The void ABI cannot return a status; the key invariant is
   // that nothing observable changes.
+  int symbol = 0;
+  ejit_register_symbol("post_symbol", &symbol);
+  auto SymbolError = EJitRegistrationStore::instance().consumeError();
+  EXPECT_EQ(SymbolError.code, kEjitStatusInvalidParam);
+  EXPECT_EQ(SymbolError.funcName, "post_symbol");
   const uint8_t bc[] = {1, 2, 3, 4};
   ejit_register_bitcode("post_fn", bc, sizeof(bc));
   int sv = 0;
@@ -1157,8 +1257,15 @@ TEST(EJitCApiTaskpool, IcacheSlotRegistrationCarriesTheSentinel) {
                             &missFnStandIn);
   ejit_register_icache_slot("guarded_c_fn", &guardedCells[0], 1, nullptr);
 
-  Config Cfg;
-  EJit ejit(Cfg);
+  // This test pins the C-ABI sentinel/guarded registration contract itself.
+  // Keep it out of the profile window: in an audit build Config{} enables the
+  // default profile-audit mode, whose icacheFill guard must reject the fake
+  // unpublished pointers used below. The audit/PGO rejection and real Tier-2
+  // fill are covered by SharedPgoInlineCacheWaitsForTier2.
+  Config TestConfig;
+  TestConfig.enablePgo = false;
+  TestConfig.enableProfileAudit = false;
+  EJit ejit(TestConfig);
   ASSERT_FALSE(ejit.initFailed());
   EJitSharedTaskPool *sp = ejit.sharedTaskPool();
   ASSERT_NE(sp, nullptr);
@@ -1170,15 +1277,8 @@ TEST(EJitCApiTaskpool, IcacheSlotRegistrationCarriesTheSentinel) {
                  sp->icacheBeginResolve());
   sp->icacheFill(guardedIdx, reinterpret_cast<void *>(0x3000), id, 1,
                  sp->icacheBeginResolve());
-  if (Cfg.enablePgo || Cfg.enableProfileAudit) {
-    // Audit sampling must not let unregistered mock pointers bypass Tier-1.
-    // Real Tier-2 publication/fill is covered by the production PGO tests.
-    ASSERT_EQ(sentinelCells[3], reinterpret_cast<uintptr_t>(&missFnStandIn));
-    ASSERT_EQ(guardedCells[3], 0u);
-  } else {
-    ASSERT_EQ(sentinelCells[3], 0x2000u);
-    ASSERT_EQ(guardedCells[3], 0x3000u);
-  }
+  ASSERT_EQ(sentinelCells[3], 0x2000u);
+  ASSERT_EQ(guardedCells[3], 0x3000u);
 
   // The public activate path drains: sentinel slot -> &MissFn, guarded slot
   // -> 0. This is the C-ABI end of the contract the SharedTaskPool tests pin

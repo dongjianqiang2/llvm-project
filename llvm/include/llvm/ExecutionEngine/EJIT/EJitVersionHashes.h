@@ -75,6 +75,8 @@ void discardPendingVersionIR(StringRef Dylib);
 void failPendingVersionIR(StringRef Dylib);
 void completeVersionHash(uint64_t Sequence, const VersionMachineHashes &Code,
                          VersionHashStage Stage = VersionHashStage::Linked);
+void completeVersionHashReuse(uint64_t Sequence, uint64_t SourceSequence,
+                              const void *PhysicalFunction);
 void printVersionHashes(const char *Name, uint32_t Start, uint32_t Limit);
 void printVersionHashSummary(const char *Name);
 void addVersionHashPlugin(orc::ObjectLinkingLayer &Layer);

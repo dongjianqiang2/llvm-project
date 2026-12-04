@@ -2409,6 +2409,33 @@ Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
 
 } // namespace llvm::ejit::fieldfold
 
+void EJitFieldFoldSupport::tagFrozenSites(Module &M) {
+  // Number input loads BEFORE specialization. Never match by the order in
+  // which replacements happen. Clones retain the ID and become ambiguous.
+  uint64_t Site = 0;
+  for (Function &F : M)
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB)
+        if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          LI->setMetadata(FrozenSiteMD, nullptr);
+          if (++Site > 4096) continue;
+          const Value *Root = getUnderlyingObject(LI->getPointerOperand());
+          std::string Origin = F.getName().str();
+          if (Root->hasName()) Origin += ":" + Root->getName().str();
+          else Origin += ":unknown-base";
+          const GlobalVariable *GV = nullptr;
+          if (auto Offset = ejitPeriodConstFieldOffset(
+                  LI->getPointerOperand(), M.getDataLayout(), GV))
+            Origin += "+field_offset=" + std::to_string(*Offset);
+          // Bounded metadata. Truncation remains explicit in the snapshot.
+          if (Origin.size() > 64) Origin.resize(64);
+          LI->setMetadata(FrozenSiteMD, MDNode::get(M.getContext(), {
+              ConstantAsMetadata::get(ConstantInt::get(
+                  Type::getInt64Ty(M.getContext()), Site)),
+              MDString::get(M.getContext(), Origin)}));
+        }
+}
+
 
 void EJitFieldFoldSupport::recordValueReplacement(
     LoadInst *LI, Constant *Value, bool ProvenValue, const DataLayout &DL,
@@ -2893,3 +2920,42 @@ void EJitFieldFoldSupport::removePeriodConstLoadInstrumentation(Module &M) {
   Counters->eraseFromParent();
 }
 #endif
+
+void EJitFieldFoldSupport::recordFrozenReplacement(LoadInst *LI,
+    Constant *Value, bool ProvenValue, const DataLayout &DL) const {
+    if (frozenCapture) {
+      // Legacy pointer-base substitutions are address plumbing, not mayconst
+      // values. The preserved-dimension path replaces only proven load values.
+      bool IsValue = ProvenValue ||
+          isPeriodConstLoad(LI, periodConstFieldMap_, DL, freeDimAssumptions_);
+      for (const BoundPointerState &State : boundStates_)
+        IsValue |= isBoundPeriodConstLoad(LI, State.boundArguments,
+                                      State.periodConstFields, DL,
+                                      freeDimAssumptions_);
+      if (IsValue) {
+        uint64_t Site = 0;
+        StringRef Origin;
+        if (MDNode *MD = LI->getMetadata(FrozenSiteMD))
+          if (MD->getNumOperands() == 2)
+            if (auto *ID = mdconst::dyn_extract<ConstantInt>(MD->getOperand(0)))
+              if (auto *Name = dyn_cast<MDString>(MD->getOperand(1))) {
+                Site = ID->getZExtValue();
+                Origin = Name->getString();
+              }
+        // Scalar constants only: never recursively print an unbounded aggregate.
+        std::string ValueText;
+        raw_string_ostream OS(ValueText);
+        if ((isa<ConstantInt>(Value) &&
+             Value->getType()->getIntegerBitWidth() <= 128) ||
+            isa<ConstantFP>(Value) || isa<ConstantPointerNull>(Value))
+          Value->printAsOperand(OS, true);
+        else if (auto *CE = dyn_cast<ConstantExpr>(Value);
+                 CE && CE->getOpcode() == Instruction::IntToPtr &&
+                 isa<ConstantInt>(CE->getOperand(0)))
+          Value->printAsOperand(OS, true);
+        else
+          Site = 0;
+        frozenCapture->record(Site, Origin, ValueText);
+      }
+    }
+}

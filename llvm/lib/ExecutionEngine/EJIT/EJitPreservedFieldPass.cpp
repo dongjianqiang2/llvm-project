@@ -930,6 +930,7 @@ EJitPreservedFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       for (auto &Input : preservedPointerInputs_)
         if (Input.second == R.LI)
           Input.second = R.ConstVal;
+    recordFrozenReplacement(R.LI, R.ConstVal, true, DL);
     R.LI->replaceAllUsesWith(R.ConstVal);
     recordValueReplacement(R.LI, R.ConstVal, true, DL, &preservedLoadArgs_);
     R.LI->eraseFromParent();
