@@ -77,6 +77,10 @@ set(EJIT_SOURCES
   EJitRuntime.cpp
   EJitDiag.cpp
   EJitOrcEngine.cpp
+  EJitVersionHashes.cpp
+  EJitFoldSnapshot.cpp
+  EJitFoldSnapshotDiagnostics.cpp
+  EJitVersionCodeHash.cpp
   EJitLinkDiagPlugin.cpp
   EJitLinkOptimizationPlugin.cpp
   EJitLibcallStubs.cpp
@@ -85,6 +89,8 @@ set(EJIT_SOURCES
   EJitModuleLoader.cpp
   EJitRegistrationStore.cpp
   EJitStructFieldPass.cpp
+  EJitFieldFoldSupport.cpp
+  EJitPreservedFieldPass.cpp
   EJitOptimizer.cpp
   EJitProfileMerge.cpp
   EJitCodePool.cpp
@@ -153,6 +159,13 @@ add_llvm_component_library(LLVMEJIT
   # ejit_minimal target below (see §6.5 of EJIT_LIBRARY_TRIMMING.md).
   # ExecutionEngine is not listed — it's already pulled by OrcJIT.
 )
+
+# Resolve the optimizer, diagnostics and code-pool references at the DSO link.
+# Leave the static product's trimmed component closure unchanged.
+if(BUILD_SHARED_LIBS)
+  target_link_libraries(LLVMEJIT PRIVATE LLVMPasses LLVMScalarOpts LLVMVectorize
+    LLVMipo LLVMTargetParser LLVMOrcShared)
+endif()
 
 if(EJIT_SRE_TASKPOOL_NO_RECLAIM)
   target_compile_definitions(LLVMEJIT PRIVATE

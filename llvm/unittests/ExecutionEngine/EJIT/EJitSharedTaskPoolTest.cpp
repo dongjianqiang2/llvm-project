@@ -16,6 +16,7 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPool.h"
 #include "llvm/ExecutionEngine/EJIT/EJitModuleLoader.h"
+#include "llvm/ExecutionEngine/EJIT/EJitOptions.h"
 #include "gtest/gtest.h"
 #include <algorithm>
 #include <atomic>
@@ -467,6 +468,32 @@ protected:
   void TearDown() override {
     ejitIcacheClearAll();
     EJitCoreId::resetForTest();
+  }
+
+  void checkCompilePolicyAttach(bool OwnerPreserved, bool PeerPreserved,
+                                EJitSharedTaskPool::InitResult Expected) {
+    constexpr uint64_t Functions = 0x1234, Lifecycles = 0x5678;
+    Config OwnerCfg, PeerCfg;
+    OwnerCfg.preserveDimensions = OwnerPreserved;
+    PeerCfg.preserveDimensions = PeerPreserved;
+    PeerCfg.enableVersionHashes = true; // worker-local; must not affect attach
+    const auto Fingerprint = [&](const Config &Cfg) {
+      return sharedCompilePolicyFingerprint(Functions, Lifecycles, Cfg);
+    };
+    const uint64_t Legacy = Functions * 0x9e3779b97f4a7c15ULL ^ Lifecycles;
+    EXPECT_EQ(Fingerprint(Config{}), Legacy);
+    EJitSharedTaskPool Owner, Peer;
+    Owner.bind(state_.get());
+    Owner.setCompiler(&mockCompile, nullptr);
+    Owner.setMode(EJitCompileMode::Async);
+    Owner.setRegistrationFingerprint(Fingerprint(OwnerCfg));
+    EJitCoreId::setCurrentForTest(0);
+    ASSERT_EQ(Owner.init(), EJitSharedTaskPool::InitResult::BecameOwner);
+    Peer.bind(state_.get());
+    Peer.setRegistrationFingerprint(Fingerprint(PeerCfg));
+    EJitCoreId::setCurrentForTest(1);
+    EXPECT_EQ(Peer.init(), Expected);
+    EXPECT_FALSE(Peer.isOwner());
   }
 
   void checkAndReleaseHit(EJitSharedTaskPool &pool,
@@ -2509,6 +2536,26 @@ TEST_F(SharedTaskPoolTest, RegistrationFingerprintMatchAttaches) {
   peer.setRegistrationFingerprint(0xA1B2C3D4E5F60718ull); // same mapping
   EJitCoreId::setCurrentForTest(1);
   EXPECT_EQ(peer.init(), EJitSharedTaskPool::InitResult::AttachedReady);
+}
+
+TEST_F(SharedTaskPoolTest, PreservedOwnerAcceptsPreservedPeer) {
+  checkCompilePolicyAttach(true, true,
+                           EJitSharedTaskPool::InitResult::AttachedReady);
+}
+
+TEST_F(SharedTaskPoolTest, OrdinaryOwnerAcceptsHashEnabledOrdinaryPeer) {
+  checkCompilePolicyAttach(false, false,
+                           EJitSharedTaskPool::InitResult::AttachedReady);
+}
+
+TEST_F(SharedTaskPoolTest, PreservedOwnerRejectsOrdinaryPeer) {
+  checkCompilePolicyAttach(true, false,
+                           EJitSharedTaskPool::InitResult::FingerprintMismatch);
+}
+
+TEST_F(SharedTaskPoolTest, OrdinaryOwnerRejectsPreservedPeer) {
+  checkCompilePolicyAttach(false, true,
+                           EJitSharedTaskPool::InitResult::FingerprintMismatch);
 }
 
 // 三 — a peer whose registration fingerprint differs is cleanly rejected and
@@ -5922,7 +5969,11 @@ TEST_F(SharedTaskPoolTest, SharedPgoHonorsConcurrentProfileLimit) {
 
 TEST_F(SharedTaskPoolTest,
        DesignatedOwnerWorkerServesConcurrentPgoProducerCores) {
+#ifdef EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE
+  constexpr uint32_t kOwnerCore = EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE;
+#else
   constexpr uint32_t kOwnerCore = 8;
+#endif
   constexpr uint32_t kProducerCount = 3;
   constexpr uint32_t kProducerCores[kProducerCount] = {18, 19, 20};
   constexpr uint32_t kFuncIndices[kProducerCount] = {5, 6, 7};
@@ -5988,7 +6039,7 @@ TEST_F(SharedTaskPoolTest,
   EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 2u);
   EXPECT_EQ(owner.pendingCount(), 2u);
 
-  // Deterministically step the already-started core-8 worker. Producer-side
+  // Deterministically step the already-started owner worker. Producer-side
   // admission above used real concurrent host threads; manual polling keeps
   // compile completion ordering stable for the assertions below.
   EJitCoreId::setCurrentForTest(kOwnerCore);

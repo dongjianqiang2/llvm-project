@@ -305,7 +305,7 @@ struct EJitSharedPoolSplit {
 //===----------------------------------------------------------------------===//
 struct alignas(kEJitSharedCacheLine) EJitSharedDumpState {
   EJitAtomicU32 lock;          ///< 0 free, 1 locked by filter/capture/print
-  EJitAtomicU32 filterEnabled; ///< 1 => filterName is active
+  EJitAtomicU32 filterEnabled; ///< bit0 active; bit1 IR-only; bit2 ASM-only
   EJitAtomicU32 hasDump;       ///< 1 => latest-capture metadata is valid
   EJitAtomicU32 status;        ///< bit2 => resultName was truncated
   uint32_t filterLen;

@@ -1,6 +1,7 @@
 //===-- EJitOptimizer.cpp - JIT Optimization Pipeline ---------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
 #include "llvm/ExecutionEngine/EJIT/EJitBranchProfile.h"
 #include "llvm/ADT/DenseSet.h"
@@ -9,6 +10,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
+#include "llvm/ExecutionEngine/EJIT/EJitPreservedFieldPass.h"
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
 #include "llvm/ExecutionEngine/EJIT/EJitValueProfile.h"
 #endif
@@ -21,12 +23,13 @@
 // The post-specialization cleanup is the real LLVM -O2 function-simplification
 // pipeline (PassBuilder::buildFunctionSimplificationPipeline); only the light
 // cleanupFPM_ and the LowerExpect prefix are hand-added below.
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/VirtualFileSystem.h"
-#include "llvm/Transforms/IPO/Inliner.h"
 #include "llvm/Transforms/EmbeddedJIT/EJitFreeDim.h"
-#include "llvm/ADT/ScopeExit.h"
+#include "llvm/Transforms/IPO/FunctionAttrs.h"
+#include "llvm/Transforms/IPO/Inliner.h"
 #include "llvm/Transforms/IPO/SCCP.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Instrumentation/InstrProfiling.h"
@@ -42,6 +45,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
 #include "llvm/Transforms/Vectorize/SLPVectorizer.h"
 #include <limits>
@@ -77,10 +81,13 @@ static bool periodConstSitesCorrespond(const EJitPeriodConstLoadSite &L,
 #endif
 
 EJitOptimizer::EJitOptimizer(PeriodArrayRegistry &reg, TargetMachine *TM)
-    : registry_(reg) {
-  // The function-simplification pipeline queries more than the analyses
-  // referenced directly by EJIT. Register the full LLVM analysis set and
-  // wire its proxies before constructing the per-tier pass managers.
+    : EJitOptimizer(reg, false, TM) {}
+
+EJitOptimizer::EJitOptimizer(PeriodArrayRegistry &reg, bool PreserveDimensions,
+                             TargetMachine *TM)
+    : registry_(reg), preserveDimensions_(PreserveDimensions) {
+  // Register the full LLVM analysis set and its proxies before constructing
+  // the per-tier pass managers.
   PassBuilder PB(TM);
   PB.registerFunctionAnalyses(FAM_);
   PB.registerLoopAnalyses(LAM_);
@@ -138,16 +145,17 @@ EJitOptimizer::EJitOptimizer(PeriodArrayRegistry &reg, TargetMachine *TM)
 }
 
 void EJitOptimizer::clearAnalyses() {
+  MAM_.clear();
+  CGAM_.clear();
   FAM_.clear();
   LAM_.clear();
-  CGAM_.clear();
-  MAM_.clear();
 }
 
 // Only cache the entry's resolved runtime views. The pass must rediscover
 // arguments, calls, globals and local witnesses in each new IR snapshot.
 static SmallVector<EJitBoundPointerView, kEJitMaxBoundPointers>
-resolveBoundViews(const Module &M, const SpecializationContext &ctx) {
+resolveBoundViews(const Module &M, const SpecializationContext &ctx,
+                  bool PreserveDimensions) {
   auto Views = ctx.boundPointers;
   if (Views.empty())
     return Views;
@@ -167,6 +175,9 @@ resolveBoundViews(const Module &M, const SpecializationContext &ctx) {
         Periods.try_emplace(Index->getZExtValue(), Period->getString());
     }
   for (auto &View : Views) {
+    if (PreserveDimensions &&
+        View.periodInstance != std::numeric_limits<uint32_t>::max())
+      continue;
     StringRef Period = Periods.lookup(View.argIndex);
     for (const auto &Dim : ctx.dimensions)
       if (Dim.periodName == Period) {
@@ -177,7 +188,79 @@ resolveBoundViews(const Module &M, const SpecializationContext &ctx) {
   return Views;
 }
 
+// The selected entry is exported and explicitly looked up by ORC. Retention
+// lists are not incoming execution contexts for that entry. Remove only those
+// references, then prune bounded, trivially dead internal caller chains. Keep
+// live calls, address escapes, recursion and retained helpers intact: the
+// preserved pass must still reject a non-closed entry in those cases.
+static void preparePreservedEntryReferences(Module &M, StringRef EntryName) {
+  Function *Root = M.getFunction(EntryName);
+  if (!Root || Root->isDeclaration() || !Root->hasExternalLinkage() ||
+      !hasMDStringEntry(Root->getMetadata(MD_EJIT_METADATA), TAG_EJIT_ENTRY))
+    return;
+
+  removeFromUsedLists(
+      M, [Root](Constant *C) { return C->stripPointerCasts() == Root; });
+  Root->removeDeadConstantUsers();
+  if (Root->use_empty())
+    return;
+
+  // Walk only the entry's incoming instruction users, not unrelated dead
+  // functions or registered objects. Constant/alias escapes stay conservative.
+  SmallVector<Function *, 16> Callers{Root};
+  unsigned RemainingUses = 16384;
+  for (unsigned I = 0; I < Callers.size() && Callers.size() != 128; ++I)
+    for (User *U : Callers[I]->users()) {
+      if (!RemainingUses--)
+        return;
+      auto *Inst = dyn_cast<Instruction>(U);
+      if (!Inst || is_contained(Callers, Inst->getFunction()))
+        continue;
+      Callers.push_back(Inst->getFunction());
+      if (Callers.size() == 128)
+        break;
+    }
+
+  unsigned Removed = 0;
+  for (unsigned Round = 0; Round != 8 && Removed != 128; ++Round) {
+    bool Changed = false;
+    for (Function *&F : reverse(Callers)) {
+      if (!F || F == Root || !F->hasLocalLinkage() || F->hasComdat() ||
+          hasMDStringEntry(F->getMetadata(MD_EJIT_METADATA), TAG_EJIT_ENTRY))
+        continue;
+      F->removeDeadConstantUsers();
+      if (!F->use_empty())
+        continue;
+      F->eraseFromParent();
+      F = nullptr;
+      Changed = true;
+      if (++Removed == 128)
+        break;
+    }
+    Root->removeDeadConstantUsers();
+    if (!Changed || Root->use_empty())
+      break;
+  }
+  EJIT_DIAG_VERBOSE(
+      "preserved entry references func=%s dead_functions=%u closed=%u",
+      Root->getName().str().c_str(), Removed,
+      static_cast<unsigned>(Root->use_empty()));
+}
+
 void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
+  if (preserveDimensions_) {
+    clearAnalyses();
+    preparePreservedEntryReferences(M, ctx.fnName);
+  }
+  ctx.foldSnapshot = beginFoldSnapshot(M, ctx);
+  auto FinishSnapshot = make_scope_exit([&] {
+    if (ctx.foldSnapshot) {
+      finishFoldSnapshot(M);
+      ctx.foldSnapshot->firstSite.clear();
+      ctx.foldSnapshot->firstSite.rehash(0);
+      ctx.foldSnapshot->finishCapture();
+    }
+  });
   // All tier exits, including temporary PGO Gen and audit-only Baseline, must
   // return executable IR with real runtime inputs and no private marker.
   auto LowerFreeDims = make_scope_exit([&] {
@@ -237,9 +320,9 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
   }
 #endif
 
-  // Phase 1 - specialize (common to all tiers): turn the period index and
-  // every period_const field into a compile-time constant.
-  const auto BoundViews = resolveBoundViews(M, ctx);
+  // Phase 1 is common to Gen/Use. In preserved mode, period values exist
+  // only in the load evaluator; the real arguments remain in executable IR.
+  const auto BoundViews = resolveBoundViews(M, ctx, preserveDimensions_);
   applyBoundPointerFacts(M, ctx);
   preReplacePeriodIndices(M, ctx);
   runInstCombine(M);
@@ -838,6 +921,8 @@ void EJitOptimizer::applyBoundPointerFacts(Module &M,
 
 void EJitOptimizer::preReplacePeriodIndices(Module &M,
                                             const SpecializationContext &ctx) {
+  if (preserveDimensions_)
+    return;
   LLVM_DEBUG(dbgs() << "ejit-optimizer: preReplacePeriodIndices, "
                     << ctx.dimensions.size() << " dim(s)\n");
   for (Function &F : M.functions()) {
@@ -920,16 +1005,27 @@ void EJitOptimizer::runStructFieldPass(
   SmallVector<EJitLocalWitnessPeriod, 4> LocalPeriods;
   for (const auto &Dim : ctx.dimensions)
     LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
-  EJitStructFieldPass structField(registry_, BoundPointers, ctx.fnName, LocalPeriods);
-  structField.initFromModule(M);
-  for (Function &F : M.functions())
-    if (!F.isDeclaration()) {
-      // This pass is invoked directly rather than through a pass manager.
-      // Honor its invalidation result: in particular LastRunTrackingAnalysis
-      // must not tell the next InstCombine that no IR changed since its run.
-      PreservedAnalyses PA = structField.run(F, FAM_);
-      FAM_.invalidate(F, PA);
-    }
+  auto Run = [&](auto &Pass) {
+    Pass.valueCapture = ctx.foldSnapshot.get();
+    Pass.initFromModule(M);
+    for (Function &F : M.functions())
+      if (!F.isDeclaration()) {
+        // This pass is invoked directly rather than through a pass manager.
+        // Honor its invalidation result: in particular LastRunTrackingAnalysis
+        // must not tell the next InstCombine that no IR changed since its run.
+        PreservedAnalyses PA = Pass.run(F, FAM_);
+        FAM_.invalidate(F, PA);
+      }
+  };
+  if (preserveDimensions_) {
+    EJitPreservedFieldPass Pass(registry_, BoundPointers, ctx.fnName, LocalPeriods);
+    Pass.setPreservedDimensions(ctx);
+    Run(Pass);
+    clearAnalyses();
+  } else {
+    EJitStructFieldPass Pass(registry_, BoundPointers, ctx.fnName, LocalPeriods);
+    Run(Pass);
+  }
 }
 
 FunctionPassManager &
@@ -977,4 +1073,37 @@ void EJitOptimizer::runOptimizationPipeline(
           M.getTargetTriple().isAArch64())
         vectorFPM_.run(F, FAM_);
     }
+  if (preserveDimensions_) {
+    SmallVector<EJitLocalWitnessPeriod, 4> LocalPeriods;
+    for (const auto &Dim : ctx.dimensions)
+      LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
+    EJitPreservedFieldPass FinalRoots(registry_, BoundViews, ctx.fnName,
+                                      LocalPeriods);
+    FinalRoots.setPreservedDimensions(ctx);
+    FinalRoots.valueCapture = ctx.foldSnapshot.get();
+    FinalRoots.initFromModule(M);
+    // No EJIT field folding after this point: an absolute root must not let a
+    // rejected field borrow another registration's authorization.
+    if (FinalRoots.materializeStablePointerRoots(M)) {
+      clearAnalyses();
+      for (Function &F : M)
+        if (!F.isDeclaration())
+          cleanupFPM_.run(F, FAM_);
+    }
+  }
+  // Field folding can make a retained accessor's result unused. Let LLVM
+  // prove its effects before deleting the call; noinline is not a reason to
+  // execute a pure, unused call, and impure/non-returning calls must survive.
+  if (llvm::any_of(M, [](const Function &F) {
+        return !F.isDeclaration() && F.hasLocalLinkage() && !F.use_empty();
+      })) {
+    clearAnalyses();
+    ModulePassManager Attributes;
+    Attributes.addPass(createModuleToPostOrderCGSCCPassAdaptor(
+        PostOrderFunctionAttrsPass()));
+    Attributes.run(M, MAM_);
+    for (Function &F : M)
+      if (!F.isDeclaration())
+        cleanupFPM_.run(F, FAM_);
+  }
 }

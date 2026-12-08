@@ -1,6 +1,7 @@
 //===-- EJitCompileDriver.cpp - Compilation Scheduler ---------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "EJitCodePoolCounters.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
@@ -299,9 +300,9 @@ bool EJitCompileDriver::startSharedTaskPool() {
   // Publish this core's funcIndex/dimType registration digest so a peer with a
   // divergent mapping is cleanly rejected at attach (spec §11), never silently
   // running against mismatched indices.
-  sharedPool_.setRegistrationFingerprint(
-      EJitFuncRegistry::instance().fingerprint() * 0x9e3779b97f4a7c15ULL ^
-      EJitLifecycleRegistry::instance().fingerprint());
+  sharedPool_.setRegistrationFingerprint(sharedCompilePolicyFingerprint(
+      EJitFuncRegistry::instance().fingerprint(),
+      EJitLifecycleRegistry::instance().fingerprint(), config_));
   EJitSharedTaskPool::InitResult r = sharedPool_.init();
   switch (r) {
   case EJitSharedTaskPool::InitResult::BecameOwner:
@@ -320,7 +321,9 @@ bool EJitCompileDriver::startSharedTaskPool() {
     EJIT_DIAG("shared taskpool init FAILED: ABI mismatch (magic/version/size)");
     return false;
   case EJitSharedTaskPool::InitResult::FingerprintMismatch:
-    EJIT_DIAG("shared taskpool init FAILED: registration fingerprint mismatch");
+    EJIT_DIAG("shared taskpool init FAILED: registration or compile policy "
+              "fingerprint mismatch (local preserved_dims=%u)",
+              unsigned(config_.preserveDimensions));
     return false;
   case EJitSharedTaskPool::InitResult::NoState:
     EJIT_DIAG("shared taskpool init FAILED: no shared state bound");
@@ -437,6 +440,19 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   SpecializationContext ctx;
   ctx.fnName = funcName;
   ctx.cacheKey = cacheKey;
+  if (foldSnapshotStats().enabled) {
+    ctx.diagnosticSource = foldSnapshotSource(bitcode);
+    ctx.diagnosticGeneration = request ? request->generation : 0;
+    for (unsigned I = 0; I < dimCount; ++I) {
+      uint32_t Version = 0;
+      if (request)
+        for (unsigned J = 0; J < request->numDims; ++J)
+          if (request->dims[J].dimType == meta.dimTypes[I] &&
+              request->dims[J].instanceId == dims[I])
+            Version = request->versions[J];
+      ctx.diagnosticVersions.push_back(Version);
+    }
+  }
   ctx.optLevel = config_.optLevel;
   for (unsigned i = 0; i < dimCount; ++i)
     ctx.dimensions.push_back({periodNames[i], dims[i]});

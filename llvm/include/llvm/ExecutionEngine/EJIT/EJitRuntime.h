@@ -167,6 +167,32 @@ ejit_status_t ejit_init(const ejit_config_t *config);
 /// with LLVMProfileData + LLVMInstrumentation (a build without PGO support
 /// treats this as ejit_init). PGO is off for plain ejit_init().
 ejit_status_t ejit_init_pgo(const ejit_config_t *config);
+
+/// Independent online PGO with dimension arguments preserved. Enables bounded
+/// worker-local IR/machine-code hashes; does not enable version sharing.
+ejit_status_t ejit_init_pgo_preserved(const ejit_config_t *config);
+/// Call on the compiler core. Enable before compilation; zero stops capture.
+int ejit_version_hash_enable(int enabled);
+/// Print version records, not functions. Null/"*" selects all names.
+/// Start is a raw record index; limit 0 prints all remaining captured records.
+void ejit_print_version_hashes(const char *name, uint32_t start,
+                               uint32_t limit);
+void ejit_print_version_hash_summary(const char *name);
+/// Clear diagnostic records only. In-flight callbacks from before reset expire.
+void ejit_version_hash_reset(void);
+
+/// Compiler-core diagnostic capture only; disabled by default. Configure before
+/// compiling T2. budget_bytes=0 selects 64 MiB. Configuration/reset clears only
+/// snapshots, never code or PGO state. Returns 0 on success, -1 on invalid budget.
+int ejit_fold_snapshot_config(int enabled, uint64_t budget_bytes);
+void ejit_fold_snapshot_reset(void);
+/// T2 linked-artifact sharing, not publication or execution coverage.
+void ejit_print_fold_snapshot_summary(const char *name);
+/// Null/"*" selects all entries. start is a raw version row; limit=0 prints all.
+void ejit_print_fold_snapshot_diff(const char *name, uint32_t start, uint32_t limit);
+void ejit_print_fold_snapshot_values(const char *name, uint32_t start,
+                                     uint32_t limit);
+
 void ejit_shutdown(void);
 
 // Symbol registration for bare-metal (no dlsym)
@@ -342,10 +368,24 @@ ejit_status_t ejit_vp_get_stats(ejit_vp_stats_t *out);
 /// core and are never copied into shared taskpool memory.
 void ejit_dump_func(const char *name);
 
+/// Format-selective capture, with the same name/"*"/NULL semantics as above.
+/// Set before compilation: IR-only skips diagnostic assembly generation;
+/// ASM-only skips IR text rendering. Existing saved entries are not regenerated.
+/// ASM requires the existing backend support (EJIT_DUMP_ASM on trimmed builds).
+void ejit_dump_func_ir(const char *name);
+void ejit_dump_func_asm(const char *name);
+
 /// Print the saved worker-local IR+ASM for \p name through the platform log.
 /// Passing NULL or "" prints every entry saved on the calling core. A
 /// non-worker core reports which worker owns the latest matching capture.
 void ejit_print_dumped(const char *name);
+
+/// Print only IR or only ASM for ALL entries saved on the calling worker core.
+/// No arguments, no compilation, no change to the capture filter. As with the
+/// old dump, each function keeps its latest captured Baseline/T2, not all
+/// versions. ASM is diagnostic re-emission, not disassembly of linked bytes.
+void dump_all_ir(void);
+void dump_all_asm(void);
 
 /// Print the complete specialization module captured for \p name, including
 /// all retained function definitions in that module. Passing NULL or ""

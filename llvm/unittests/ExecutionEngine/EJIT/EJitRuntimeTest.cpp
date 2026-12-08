@@ -16,6 +16,7 @@
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOptions.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
+#include "llvm/ExecutionEngine/EJIT/EJitProfileMerge.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRegistrationStore.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
@@ -179,6 +180,206 @@ TEST(EJitDump, SkipsTemporaryPgoTier1Capture) {
       CompileTier::PGOUse, "dump_temporary_tier1", "dump_temporary_tier1"));
   EXPECT_FALSE(llvm::ejit::detail::shouldCaptureDump(
       CompileTier::PGOUse, "other", "dump_temporary_tier1"));
+}
+#endif
+
+#if defined(EJIT_DUMP_SUPPORT) && defined(EJIT_DIAG_ENABLE) && \
+    !defined(EJIT_FREESTANDING) && GTEST_HAS_STREAM_REDIRECTION
+namespace {
+class EJitDumpSelection : public testing::Test {
+protected:
+  int SavedLevel = 0;
+  EJitRuntimeState State;
+  std::unique_ptr<EJitOrcEngine> Engine;
+  uint64_t NextKey = 0xdef000;
+  std::string Profile;
+
+  void SetUp() override {
+    SavedLevel = gEJitDiagLevel;
+    gEJitDiagLevel = EJIT_LOG_LVL_INFO;
+    setDumpSharedState(nullptr);
+    setDumpFuncFilter("");
+    auto E = EJitOrcEngine::Create(Config(), State.getRegistry(), State);
+    ASSERT_TRUE(bool(E));
+    Engine = std::move(*E);
+  }
+  void TearDown() override {
+    setDumpSharedState(nullptr);
+    setDumpFuncFilter("");
+    gEJitDiagLevel = SavedLevel;
+  }
+  void compile(StringRef Name, CompileTier Tier = CompileTier::PGOUse,
+               unsigned Calls = 1) {
+    LLVMContext C;
+    Module M("dump_selection", C);
+    auto *F = Function::Create(FunctionType::get(Type::getInt32Ty(C), false),
+                               Function::ExternalLinkage, Name, M);
+    F->setMetadata(MD_EJIT_METADATA,
+        MDNode::get(C, {MDNode::get(C, MDString::get(C, TAG_EJIT_ENTRY))}));
+    IRBuilder<> B(BasicBlock::Create(C, "entry", F));
+    B.CreateRet(B.getInt32(42));
+    std::string BC;
+    raw_string_ostream OS(BC);
+    WriteBitcodeToFile(M, OS);
+    SpecializationContext X;
+    X.fnName = Name.str();
+    X.cacheKey = NextKey++;
+    X.tier = Tier;
+    X.profileData = Profile;
+    Engine->setActiveContext(&X);
+    auto LoadError = Engine->loadBitcodeModule(BC, X.cacheKey, X.fnName);
+    Engine->setActiveContext(nullptr);
+    ASSERT_FALSE(errorToBool(std::move(LoadError)));
+    // Materialization consumes the context synchronously during lookup.
+    Engine->setActiveContext(&X);
+    auto Address = Engine->lookup(X.cacheKey, X.fnName);
+    Engine->setActiveContext(nullptr);
+    ASSERT_TRUE(bool(Address));
+#ifdef EJIT_SRE_CODE_POOL
+    ASSERT_FALSE(errorToBool(Engine->flushPendingCode()));
+    ASSERT_TRUE(Engine->isCodeReady(*Address));
+#endif
+    for (unsigned I = 0; I != Calls; ++I)
+      EXPECT_EQ(reinterpret_cast<int (*)()>(*Address)(), 42);
+  }
+  std::string print(const char *Name, DumpFormat Format) {
+    testing::internal::CaptureStdout();
+    EXPECT_TRUE(printDumped(Name, Format));
+    return testing::internal::GetCapturedStdout();
+  }
+};
+
+#if !defined(EJIT_TRIM_LLVM_BACKEND) || defined(EJIT_DUMP_ASM)
+constexpr bool DumpHasAssembly = true;
+#else
+constexpr bool DumpHasAssembly = false;
+#endif
+} // namespace
+
+TEST_F(EJitDumpSelection, CaptureAndPrintFormats) {
+  const char *Names[] = {"dump_select_ir", "dump_select_asm", "dump_select_both"};
+  for (unsigned I = 0; I != 3; ++I) {
+    if (I == 0) ejit_dump_func_ir(Names[I]);
+    if (I == 1) ejit_dump_func_asm(Names[I]);
+    if (I == 2) ejit_dump_func(Names[I]);
+    compile(Names[I]);
+    std::string IR = print(Names[I], DumpFormat::IR);
+    std::string ASM = print(Names[I], DumpFormat::Assembly);
+    EXPECT_EQ(IR.find("=== dump IR begin") != std::string::npos, I != 1);
+    EXPECT_EQ(ASM.find("=== dump ASM begin") != std::string::npos,
+              I != 0 && DumpHasAssembly);
+    EXPECT_EQ(IR.find("=== dump ASM begin"), std::string::npos);
+    EXPECT_EQ(ASM.find("=== dump IR begin"), std::string::npos);
+    if (I == 0) EXPECT_NE(IR.find("asm_size=0"), std::string::npos);
+    if (I == 1) EXPECT_NE(ASM.find("ir_size=0"), std::string::npos);
+    if (I == 1 || !DumpHasAssembly)
+      EXPECT_NE((I == 1 ? IR : ASM).find("unavailable"), std::string::npos);
+  }
+  // An IR-only recompile replaces the old ASM too; never print stale text.
+  ejit_dump_func_ir("dump_select_both");
+  compile("dump_select_both");
+  EXPECT_NE(print("dump_select_both", DumpFormat::Assembly).find("unavailable"),
+            std::string::npos);
+  ejit_dump_func(nullptr);
+  EXPECT_NE(print("dump_select_ir", DumpFormat::IR).find("ret i32 42"),
+            std::string::npos);
+  testing::internal::CaptureStdout();
+  dump_all_ir();
+  std::string IR = testing::internal::GetCapturedStdout();
+  testing::internal::CaptureStdout();
+  dump_all_asm();
+  std::string ASM = testing::internal::GetCapturedStdout();
+  EXPECT_NE(IR.find("stored=dump_select_ir"), std::string::npos);
+  EXPECT_NE(ASM.find("stored=dump_select_asm"), std::string::npos);
+  EXPECT_EQ(IR.find("=== dump ASM begin"), std::string::npos);
+  EXPECT_EQ(ASM.find("=== dump IR begin"), std::string::npos);
+}
+
+TEST_F(EJitDumpSelection, SharedSelectionDisableAndTier1) {
+  auto Shared = std::make_unique<EJitSharedTaskPoolState>();
+  ejit_dump_func_ir("*");
+  setDumpSharedState(Shared.get());
+  EXPECT_EQ(Shared->dump.filterEnabled.loadAcquire(), 3u);
+  compile("dump_shared_ir");
+  EXPECT_GT(Shared->dump.irSize, 0u);
+  EXPECT_EQ(Shared->dump.asmSize, 0u);
+  // Model a peer changing the shared selection, without changing local state.
+  Shared->dump.filterEnabled.storeRelease(5u);
+  compile("dump_shared_asm");
+  EXPECT_EQ(Shared->dump.irSize, 0u);
+  EXPECT_EQ(Shared->dump.asmSize != 0, DumpHasAssembly);
+  Shared->dump.filterEnabled.storeRelease(0u);
+  Shared->dump.hasDump.storeRelease(0u);
+  compile("dump_peer_disabled");
+  EXPECT_FALSE(printDumped("dump_peer_disabled", DumpFormat::IR));
+  EXPECT_EQ(Shared->dump.hasDump.loadAcquire(), 0u);
+  ejit_dump_func("*");
+  EXPECT_EQ(Shared->dump.filterEnabled.loadAcquire(), 1u);
+  compile("dump_select_tier1", CompileTier::Instrumented);
+  EXPECT_EQ(Shared->dump.hasDump.loadAcquire(), 0u);
+  EXPECT_FALSE(printDumped("dump_select_tier1", DumpFormat::IR));
+  compile("dump_select_tier1", CompileTier::PGOUse);
+  EXPECT_NE(print("dump_select_tier1", DumpFormat::IR).find("tier=tier2"),
+            std::string::npos);
+  setDumpSharedState(nullptr);
+}
+
+TEST_F(EJitDumpSelection, PrintsAll130Entries) {
+  ejit_dump_func_ir("*");
+  for (unsigned I = 0; I != 130; ++I)
+    compile("dump_many_" + std::to_string(I));
+  ejit_dump_func_ir("");
+  testing::internal::CaptureStdout();
+  dump_all_ir();
+  std::string IR = testing::internal::GetCapturedStdout();
+  for (unsigned I = 0; I != 130; ++I)
+    EXPECT_NE(IR.find("stored=dump_many_" + std::to_string(I) + " tier="),
+              std::string::npos);
+  EXPECT_EQ(IR.find("=== dump ASM begin"), std::string::npos);
+}
+
+TEST_F(EJitDumpSelection, Real64SamplesBeforeFinalCapture) {
+  for (auto Format : {DumpFormat::IR, DumpFormat::Assembly, DumpFormat::Both}) {
+    std::string Name = "dump_real64_" + std::to_string(unsigned(Format));
+    setDumpFuncFilter(Name, Format);
+    Profile.clear();
+    compile(Name, CompileTier::Instrumented, 64);
+    EXPECT_FALSE(printDumped(Name.c_str(), Format));
+    std::vector<std::string> Names(Engine->getLastCounterNames().begin(),
+                                   Engine->getLastCounterNames().end());
+    ASSERT_FALSE(Names.empty());
+    std::vector<PgoCounterRef> Refs;
+    for (const std::string &N : Names) {
+      auto Counter = Engine->lookup(NextKey - 1, "__profc_" + N);
+      auto Data = Engine->lookup(NextKey - 1, "__profd_" + N);
+      ASSERT_TRUE(bool(Counter));
+      ASSERT_TRUE(bool(Data));
+      EXPECT_EQ(*reinterpret_cast<const uint64_t *>(*Counter), 64u);
+      Refs.push_back({N.c_str(), reinterpret_cast<uintptr_t>(*Counter),
+                      reinterpret_cast<uintptr_t>(*Data)});
+    }
+    Profile = synthesizeProfileBuffer(Refs);
+    ASSERT_FALSE(Profile.empty());
+    compile(Name, CompileTier::PGOUse);
+    std::string Text = print(Name.c_str(), Format);
+    EXPECT_NE(Text.find("tier=tier2"), std::string::npos);
+    EXPECT_EQ(Text.find("=== dump IR begin") != std::string::npos,
+              Format != DumpFormat::Assembly);
+    EXPECT_EQ(Text.find("=== dump ASM begin") != std::string::npos,
+              Format != DumpFormat::IR && DumpHasAssembly);
+  }
+}
+#endif
+
+#ifndef EJIT_DUMP_SUPPORT
+TEST(EJitDump, SelectiveApisRemainLinkableWhenDisabled) {
+  ejit_dump_func_ir("*");
+  ejit_dump_func_asm("*");
+  dump_all_ir();
+  dump_all_asm();
+  EXPECT_FALSE(printDumped(nullptr, DumpFormat::IR));
+  EXPECT_FALSE(printDumped(nullptr, DumpFormat::Assembly));
+  setDumpFuncFilter("", DumpFormat::Both);
 }
 #endif
 
@@ -1834,6 +2035,9 @@ attributes #0 = { "target-features"="+sve2,-neon" }
       Engine->loadBitcodeModule(Bitcode, Spec.cacheKey, Spec.fnName)));
   auto FnOrErr = Engine->lookup(Spec.cacheKey, Spec.fnName);
   ASSERT_TRUE(static_cast<bool>(FnOrErr));
+#ifdef EJIT_CODE_POOL_BATCHED_PUBLISH
+  ASSERT_FALSE(errorToBool(Engine->flushPendingCode()));
+#endif
   Engine->setActiveContext(nullptr);
 
   int32_t Src[64], Dst[64];

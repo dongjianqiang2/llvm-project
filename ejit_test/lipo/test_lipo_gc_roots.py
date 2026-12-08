@@ -14,9 +14,23 @@ from types import SimpleNamespace
 
 SCRIPT = Path(__file__).with_name("lipo.py")
 OPTIONAL_APIS = (
+    "ejit_init_pgo_preserved",
+    "ejit_version_hash_enable",
+    "ejit_print_version_hashes",
+    "ejit_print_version_hash_summary",
+    "ejit_fold_snapshot_config",
+    "ejit_fold_snapshot_reset",
+    "ejit_print_fold_snapshot_summary",
+    "ejit_print_fold_snapshot_diff",
+    "ejit_print_fold_snapshot_values",
+    "ejit_version_hash_reset",
     "ejit_dump_func",
     "ejit_print_dumped",
     "ejit_print_dumped_module",
+    "ejit_dump_func_ir",
+    "ejit_dump_func_asm",
+    "dump_all_ir",
+    "dump_all_asm",
     "ejit_print_period_const_ranking",
     "ejit_print_mayconst_ranking",
     "ejit_vp_get_stats",
