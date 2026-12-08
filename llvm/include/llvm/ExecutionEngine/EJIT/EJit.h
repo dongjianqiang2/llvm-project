@@ -65,11 +65,16 @@ public:
   // Configuration
   CompileMode getCompileMode() const { return config_.compileMode; }
   bool preservesDimensions() const { return config_.preserveDimensions; }
+  bool usesRepresentativeSharing() const {
+    return config_.enableRepresentativeSharing;
+  }
   void setOptimizationLevel(OptimizationLevel level);
   OptimizationLevel getOptimizationLevel() const;
 
   /// Register a user-defined external symbol for JIT resolution.
   /// Required for bare-metal where dlsym is unavailable.
+  /// In a taskpool build this is accepted only before registration freezes;
+  /// post-init calls are rejected without mutating the worker's map.
   void registerSymbol(const std::string &name, void *addr);
 
   /// Manual registration of bitcode / period arrays / static vars.
@@ -109,6 +114,11 @@ public:
   /// The shared scheduler used by the taskpool C ABI; null without a driver.
   EJitSharedTaskPool *sharedTaskPool();
   const EJitSharedTaskPool *sharedTaskPool() const;
+
+  /// Access the compile driver (for the C ABI's read-only diagnostics entry
+  /// points). May be null if the driver was not constructed.
+  EJitCompileDriver *compileDriver() { return compileDriver_.get(); }
+  const EJitCompileDriver *compileDriver() const { return compileDriver_.get(); }
 
   /// Access the module loader (for funcIndex → funcName resolution in
   /// diagnostics). Always constructed; valid for the lifetime of the instance.

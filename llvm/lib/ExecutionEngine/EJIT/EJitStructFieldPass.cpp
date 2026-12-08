@@ -158,6 +158,7 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   bool changed = !Roots.empty();
   for (auto &R : replacements) {
     recordValueReplacement(R.LI, R.ConstVal, false, DL);
+    recordFrozenReplacement(R.LI, R.ConstVal, false, DL);
     R.LI->replaceAllUsesWith(R.ConstVal);
     R.LI->eraseFromParent();
     changed = true;

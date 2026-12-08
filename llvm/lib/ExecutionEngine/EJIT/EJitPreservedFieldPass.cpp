@@ -1068,6 +1068,7 @@ bool EJitPreservedFieldPass::materializeStablePointerRoots(Module &M) {
             if (Constant *C = tryReplacePreservedLoad(LI, DL))
               Roots.emplace_back(LI, C);
   for (auto [LI, C] : Roots) {
+    recordFrozenReplacement(LI, C, true, DL);
     recordValueReplacement(LI, C, true, DL, &preservedLoadArgs_);
     LI->replaceAllUsesWith(C);
     LI->eraseFromParent();
@@ -1157,6 +1158,7 @@ EJitPreservedFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       for (auto &Input : preservedPointerInputs_)
         if (Input.second == R.LI)
           Input.second = R.ConstVal;
+    recordFrozenReplacement(R.LI, R.ConstVal, true, DL);
     R.LI->replaceAllUsesWith(R.ConstVal);
     recordValueReplacement(R.LI, R.ConstVal, true, DL, &preservedLoadArgs_);
     R.LI->eraseFromParent();

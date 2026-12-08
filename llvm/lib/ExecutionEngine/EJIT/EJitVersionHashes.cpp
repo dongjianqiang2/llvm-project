@@ -340,6 +340,35 @@ static std::string hexDigest(const VersionDigest &D) {
   return Out;
 }
 
+void llvm::ejit::completeVersionHashReuse(uint64_t Sequence,
+                                          uint64_t SourceSequence,
+                                          const void *PhysicalFunction) {
+  if (!Sequence)
+    return;
+  auto &S = store();
+  std::lock_guard<HashLock> Guard(S.mutex);
+  const uint64_t First = S.stats.firstSequence;
+  if (!S.stats.count || Sequence < First || Sequence - First >= S.stats.count) {
+    ++S.stats.stale;
+    return;
+  }
+  auto &Member = S.records[Sequence - First];
+  Member.reusedFrom = SourceSequence;
+  Member.stage = VersionHashStage::Unavailable;
+  if (SourceSequence < First || SourceSequence - First >= S.stats.count)
+    return;
+  const auto &Source = S.records[SourceSequence - First];
+  if (Source.stage != VersionHashStage::Linked || !Source.machine.valid ||
+      Source.machine.entryAddress !=
+          reinterpret_cast<uintptr_t>(PhysicalFunction) ||
+      Source.tier != Member.tier || StringRef(Source.name) != Member.name)
+    return;
+  Member.machine = Source.machine;
+  Member.stage = VersionHashStage::Reused;
+  if (!Member.successSequence)
+    Member.successSequence = nextSuccessfulVersionSequence();
+}
+
 void llvm::ejit::printVersionHashes(const char *Name, uint32_t Start,
                                     uint32_t Limit) {
   const auto S = versionHashStats();
@@ -366,10 +395,11 @@ void llvm::ejit::printVersionHashes(const char *Name, uint32_t Start,
     ++Printed;
     EJIT_DIAG_RAW(
         "[VERSION_HASH] row=%u seq=%llu entry=%s key=0x%016llx "
-        "tier=%u opt=%u stage=%u truncated=%u ir_ok=%u code_ok=%u norm_ok=%u",
+        "tier=%u opt=%u stage=%u reused_from=%llu truncated=%u ir_ok=%u "
+        "code_ok=%u norm_ok=%u",
         Next, (unsigned long long)R.sequence, R.name, (unsigned long long)R.key,
-        R.tier, R.optLevel, unsigned(R.stage), unsigned(R.truncated),
-        unsigned(R.irValid), unsigned(R.machine.valid),
+        R.tier, R.optLevel, unsigned(R.stage), (unsigned long long)R.reusedFrom,
+        unsigned(R.truncated), unsigned(R.irValid), unsigned(R.machine.valid),
         unsigned(R.machine.normalizedValid));
     ejitDiagPrintThrottle();
     for (unsigned I = 0; I != R.dimCount; ++I) {
@@ -477,7 +507,7 @@ void llvm::ejit::printVersionHashSummary(const char *Name) {
             {R.machine.normalized, R.optLevel, Comparable};
       }
     }
-    if (!Comparable || R.stage != VersionHashStage::Linked)
+    if (!Comparable)
       continue;
     ++G.complete;
     G.ir.insert(R.irNormalized);
