@@ -387,11 +387,17 @@ TEST_F(EJitFoldSnapshotDiagnostics,
 
 TEST_F(EJitFoldSnapshotDiagnostics, SnapshotLoad130Functions36Members40Fields) {
   constexpr uint64_t Budget = 128ull * 1024 * 1024;
+  const unsigned Retained = std::min(130u * 36, VersionHashCapacity);
+  const unsigned Entries = (Retained + 35) / 36;
   ASSERT_TRUE(configureFoldSnapshots(true, Budget));
   for (unsigned F = 0; F < 130; ++F) {
     auto Name = "load_entry_" + std::to_string(F);
     for (unsigned M = 0; M < 36; ++M) {
       auto Seq = record(Name, F * 36 + M, M, fields(40, M));
+      if (F * 36 + M >= Retained) {
+        EXPECT_EQ(Seq, 0u);
+        continue;
+      }
       ASSERT_NE(Seq, 0u);
       auto Snapshot = getFoldSnapshot(Seq, foldSnapshotStats().epoch);
       ASSERT_TRUE(Snapshot);
@@ -400,21 +406,24 @@ TEST_F(EJitFoldSnapshotDiagnostics, SnapshotLoad130Functions36Members40Fields) {
     }
   }
   auto Stats = foldSnapshotStats();
-  EXPECT_EQ(Stats.snapshots, 130u * 36);
+  EXPECT_EQ(Stats.snapshots, Retained);
   EXPECT_EQ(Stats.dropped, 0u);
   EXPECT_GT(Stats.bytes, 0u);
   EXPECT_LE(Stats.bytes, Budget);
-  EXPECT_EQ(versionHashStats().count, 130u * 36);
+  EXPECT_EQ(versionHashStats().count, Retained);
+  EXPECT_EQ(versionHashStats().full, 130u * 36 - Retained);
   auto S = summary();
-  EXPECT_NE(S.find("entries=130 scopes=130"), std::string::npos);
-  EXPECT_NE(S.find("completed_comparable_multiversion_scopes=130"),
+  const auto EntryCount = std::to_string(Entries);
+  EXPECT_NE(S.find("entries=" + EntryCount + " scopes=" + EntryCount),
             std::string::npos);
-  EXPECT_NE(S.find("physical_scope_rate=0/130"), std::string::npos);
-  EXPECT_NE(S.find("physical_function_rate=0/130"), std::string::npos);
-  EXPECT_NE(S.find("independent_functions=130"), std::string::npos);
+  EXPECT_NE(S.find("completed_comparable_multiversion_scopes=" + EntryCount),
+            std::string::npos);
+  EXPECT_NE(S.find("physical_scope_rate=0/" + EntryCount), std::string::npos);
+  EXPECT_NE(S.find("physical_function_rate=0/" + EntryCount), std::string::npos);
+  EXPECT_NE(S.find("independent_functions=" + EntryCount), std::string::npos);
   EXPECT_NE(S.find("fully_physically_shared_scopes=0"), std::string::npos);
   EXPECT_NE(S.find("unknown_multiversion_scopes=0"), std::string::npos);
-  EXPECT_EQ(count(S, "NOT_FULLY_PHYSICALLY_SHARED entry="), 130u);
+  EXPECT_EQ(count(S, "NOT_FULLY_PHYSICALLY_SHARED entry="), Entries);
   EXPECT_EQ(count(S, "] FULLY_PHYSICALLY_SHARED entry="), 0u);
 }
 

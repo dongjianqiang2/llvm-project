@@ -117,7 +117,7 @@ struct EJitIdentityDiagnosticOptions {
 
 struct EJitCandidateLimits {
   uint32_t maxGroups = 4096;
-  uint64_t maxIdentityBytes = 16 * 1024 * 1024;
+  uint64_t maxIdentityBytes = 24 * 1024 * 1024;
   uint64_t maxModuleBytes = 1024 * 1024;
 };
 struct EJitCandidateResult {

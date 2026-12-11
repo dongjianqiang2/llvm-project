@@ -2413,6 +2413,9 @@ static void GenerateDependencyOutputArgs(const DependencyOutputOptions &Opts,
       // Profile list arguments are generated from LanguageOptions via the
       // marshalling infrastructure.
       continue;
+    case EDK_EJITMultiVersionList:
+      // The original -mllvm arguments are generated from FrontendOptions.
+      continue;
     case EDK_DepFileEntry:
       GenerateArg(Consumer, OPT_fdepfile_entry, Dep.first);
       break;
@@ -2465,6 +2468,23 @@ static bool ParseDependencyOutputArgs(DependencyOutputOptions &Opts,
   // -fprofile-list= dependencies.
   for (const auto &Filename : Args.getAllArgValues(OPT_fprofile_list_EQ))
     Opts.ExtraDeps.emplace_back(Filename, EDK_ProfileList);
+
+  // The EJIT pass reads this file after preprocessing. Track it here so that
+  // changing only the list rebuilds objects with the new routing policy.
+  const auto LLVMArgs = Args.getAllArgValues(OPT_mllvm);
+  for (size_t I = 0; I < LLVMArgs.size(); ++I) {
+    StringRef Arg = LLVMArgs[I];
+    if (!Arg.consume_front("-"))
+      continue;
+    Arg.consume_front("-");
+    StringRef Filename;
+    if (Arg.consume_front("ejit-multi-version-funcs="))
+      Filename = Arg;
+    else if (Arg == "ejit-multi-version-funcs" && I + 1 < LLVMArgs.size())
+      Filename = LLVMArgs[++I];
+    if (!Filename.empty())
+      Opts.ExtraDeps.emplace_back(Filename.str(), EDK_EJITMultiVersionList);
+  }
 
   // Propagate the extra dependencies.
   for (const auto *A : Args.filtered(OPT_fdepfile_entry))

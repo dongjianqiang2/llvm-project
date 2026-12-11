@@ -295,6 +295,19 @@ struct EJitOrcEngine::Impl {
 #endif
 #endif
   std::unique_ptr<EJitOptimizer> optimizer;
+  std::unique_ptr<EJitOptimizer> traditionalOptimizer;
+  bool preservesDimensions = false;
+  EJitOptimizer *lastOptimizer = nullptr;
+  EJitOptimizer &optimizerFor(const SpecializationContext &Ctx) {
+    lastOptimizer = optimizer.get();
+    if (Ctx.traditionalVersion && preservesDimensions) {
+      if (!traditionalOptimizer)
+        traditionalOptimizer =
+            std::make_unique<EJitOptimizer>(*periodReg, optimizerTM.get());
+      lastOptimizer = traditionalOptimizer.get();
+    }
+    return *lastOptimizer;
+  }
 };
 
 namespace llvm {
@@ -994,12 +1007,16 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
   // Physical representative sharing requires raw dimension arguments to stay
   // live. Only period_const load results may specialize; freezing the cell itself
   // would make otherwise equivalent members different executable programs.
-  if (config.enableRepresentativeSharing || config.preserveDimensions)
+  engine->P->preservesDimensions =
+      config.enableRepresentativeSharing || config.preserveDimensions;
+  if (engine->P->preservesDimensions)
     engine->P->optimizer = std::make_unique<EJitOptimizer>(
         periodReg, true, engine->P->optimizerTM.get());
   else
     engine->P->optimizer = std::make_unique<EJitOptimizer>(
         periodReg, engine->P->optimizerTM.get());
+
+  engine->P->lastOptimizer = engine->P->optimizer.get();
 
   // Register all known global variable addresses from the PeriodArrayRegistry
   // so that external global references in any loaded bitcode module resolve
@@ -1053,7 +1070,8 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
 #endif
 
           engine->P->ordinaryPipelines.fetchAdd(1);
-          engine->P->optimizer->runPipeline(M, *ctx);
+          auto &Optimizer = engine->P->optimizerFor(*ctx);
+          Optimizer.runPipeline(M, *ctx);
           captureVersionIR(M, *ctx, R.getTargetJITDylib().getName());
 
 #ifdef EJIT_DUMP_SUPPORT
@@ -1156,7 +1174,7 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
           // Analysis results contain pointers into M. Clear them before this
           // transform returns and ORC is allowed to destroy the module; doing
           // this at the start of the next transform is already too late.
-          engine->P->optimizer->clearAnalyses();
+          Optimizer.clearAnalyses();
         });
         // PGO: claim transform-generated __profc_*/__profd_* (Instrumented).
         // Gen creates them inside runPipeline (after addIRModule), so the
@@ -1166,14 +1184,14 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
         {
           orc::SymbolFlagsMap symFlags;
           for (const std::string &name :
-               engine->P->optimizer->getLastCounterNames()) {
+               engine->P->lastOptimizer->getLastCounterNames()) {
             symFlags[engine->P->J->mangleAndIntern("__profc_" + name)] =
                 JITSymbolFlags::Exported;
             symFlags[engine->P->J->mangleAndIntern("__profd_" + name)] =
                 JITSymbolFlags::Exported;
           }
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
-          if (!engine->P->optimizer->getLastPeriodConstLoadSites().empty())
+          if (!engine->P->lastOptimizer->getLastPeriodConstLoadSites().empty())
             symFlags[engine->P->J->mangleAndIntern(
                 EJitStructFieldPass::PeriodConstCounterName)] =
                     JITSymbolFlags::Exported;
@@ -1372,15 +1390,18 @@ Expected<EJitCandidateResult> EJitOrcEngine::classifyCandidate(
     return make_error<StringError>("candidate binding unavailable: " + Missing,
                                    inconvertibleErrorCode());
   EJitCodeIdentityScope BindingScope = Scope;
+  if (Ctx.traditionalVersion)
+    BindingScope.compilerPolicy += "/traditional";
   BindingScope.bindingGeneration = EJitBindingGeneration(Bindings);
   const unsigned DiagLevel = reuseDiagnosticStore().levelFor(Scope.entry);
   EJitCandidateCapture Capture(Directory, BindingScope, Bindings,
       EJitIdentityDiagnosticOptions{DiagLevel != 0, DiagLevel >= 2 ? 256u : 0u});
   Ctx.candidateCapture = &Capture;
-  P->optimizer->clearAnalyses();
+  auto &Optimizer = P->optimizerFor(Ctx);
+  Optimizer.clearAnalyses();
   P->candidatePipelines.fetchAdd(1);
-  P->optimizer->runPipeline(M, Ctx);
-  P->optimizer->clearAnalyses();
+  Optimizer.runPipeline(M, Ctx);
+  Optimizer.clearAnalyses();
   return Capture.takeResult();
 }
 
@@ -1420,10 +1441,11 @@ EJitOrcEngine::prepareFinalCode(StringRef bitcodeData, uint64_t cacheKey,
 
   // The REAL pipeline, identical to the ORC transform layer's, with this
   // engine's active context (profile bundle, tier, dimensions, bound pointers).
-  P->optimizer->clearAnalyses();
+  auto &Optimizer = P->optimizerFor(*Ctx);
+  Optimizer.clearAnalyses();
   P->finalPipelines.fetchAdd(1);
-  P->optimizer->runPipeline(M, *Ctx);
-  P->optimizer->clearAnalyses();
+  Optimizer.runPipeline(M, *Ctx);
+  Optimizer.clearAnalyses();
   if (verifyModule(M))
     return make_error<StringError>("prepared module failed verification",
                                    inconvertibleErrorCode());
@@ -1436,6 +1458,8 @@ EJitOrcEngine::prepareFinalCode(StringRef bitcodeData, uint64_t cacheKey,
                                    inconvertibleErrorCode());
 
   EJitCodeIdentityScope BindingScope = Scope;
+  if (Ctx->traditionalVersion)
+    BindingScope.compilerPolicy += "/traditional";
   BindingScope.bindingGeneration = EJitBindingGeneration(Bindings);
   return EJitPreparedCode::create(
       orc::ThreadSafeModule(std::move(*ModuleOrErr), std::move(CtxOwner)),
@@ -1491,7 +1515,8 @@ Error EJitOrcEngine::loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
   // owner-side prepared-code route (normalizeModuleForJIT) so the two can never
   // diverge.
   normalizeModuleForJIT(**ModuleOrErr, origFnName, P->activeCtx);
-  if (P->bindRepresentativeData)
+  if (P->bindRepresentativeData &&
+      (!P->activeCtx || !P->activeCtx->traditionalVersion))
     if (auto Err =
             bindRegisteredData(**ModuleOrErr, *P->periodReg, P->userSymbols))
       return Err;
@@ -1731,27 +1756,30 @@ const SpecializationContext *EJitOrcEngine::getActiveContext() const {
 }
 
 ArrayRef<std::string> EJitOrcEngine::getLastCounterNames() const {
-  if (P->optimizer)
-    return P->optimizer->getLastCounterNames();
+  if (P->lastOptimizer)
+    return P->lastOptimizer->getLastCounterNames();
   return {};
 }
 
 ArrayRef<EJitVpFunctionInfo> EJitOrcEngine::getLastVpFunctions() const {
-  if (P->optimizer)
-    return P->optimizer->getLastVpFunctions();
+  if (P->lastOptimizer)
+    return P->lastOptimizer->getLastVpFunctions();
   return {};
 }
 
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
 ArrayRef<EJitPeriodConstLoadSite> EJitOrcEngine::getLastPeriodConstLoadSites() const {
-  if (P->optimizer)
-    return P->optimizer->getLastPeriodConstLoadSites();
+  if (P->lastOptimizer)
+    return P->lastOptimizer->getLastPeriodConstLoadSites();
   return {};
 }
 #endif
 
 bool EJitOrcEngine::printPeriodConstRanking() const {
-  return P->optimizer && P->optimizer->printPeriodConstRanking();
+  const bool Selected = P->optimizer && P->optimizer->printPeriodConstRanking();
+  const bool Traditional = P->traditionalOptimizer &&
+                          P->traditionalOptimizer->printPeriodConstRanking();
+  return Selected || Traditional;
 }
 
 void EJitOrcEngine::addUserSymbol(const std::string &name, void *addr) {

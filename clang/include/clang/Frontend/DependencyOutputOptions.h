@@ -27,6 +27,7 @@ enum ExtraDepKind {
   EDK_ProfileList,
   EDK_ModuleFile,
   EDK_DepFileEntry,
+  EDK_EJITMultiVersionList,
 };
 
 /// DependencyOutputOptions - Options for controlling the compiler dependency

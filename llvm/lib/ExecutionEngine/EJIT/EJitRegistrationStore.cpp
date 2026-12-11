@@ -3,6 +3,7 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitRegistrationStore.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
+#include "llvm/ExecutionEngine/EJIT/EJitRegistryEntry.h"
 #include <limits>
 #include <mutex>
 
@@ -44,6 +45,18 @@ void EJitRegistrationStore::registerBitcode(const std::string &funcName,
                   funcName.c_str(), static_cast<const void *>(data), size);
   std::lock_guard<decltype(mutex_)> lock(mutex_);
   bitcodes_.push_back({funcName, data, size});
+}
+
+bool EJitRegistrationStore::registerVersionPolicy(const std::string &funcName,
+                                                 uint32_t policy) {
+  if (funcName.empty() || policy > EJIT_VERSION_POLICY_SELECTED)
+    return false;
+  std::lock_guard<decltype(mutex_)> lock(mutex_);
+  for (const auto &Entry : versionPolicies_)
+    if (Entry.funcName == funcName)
+      return Entry.policy == policy;
+  versionPolicies_.push_back({funcName, policy});
+  return true;
 }
 
 void EJitRegistrationStore::registerPeriodArray(const std::string &periodName,
@@ -113,6 +126,7 @@ StoredData EJitRegistrationStore::consume() {
   std::lock_guard<decltype(mutex_)> lock(mutex_);
   StoredData data;
   data.bitcodes = std::move(bitcodes_);
+  data.versionPolicies = std::move(versionPolicies_);
   data.periodArrays = std::move(periodArrays_);
   data.staticVars = std::move(staticVars_);
   data.userSymbols = std::move(userSymbols_);
@@ -121,6 +135,7 @@ StoredData EJitRegistrationStore::consume() {
   allocationSizeLookup_ = {};
   pointerPeriodBounds_.clear();
   bitcodes_.clear();
+  versionPolicies_.clear();
   periodArrays_.clear();
   staticVars_.clear();
   userSymbols_.clear();

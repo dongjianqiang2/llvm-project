@@ -1,0 +1,111 @@
+# REQUIRES: native, system-linux
+# RUN: split-file %s %t
+# RUN: %python %t/run.py %clang %t
+#
+# Compile two independent TUs with the same allowlist, retain the existing
+# registry section under linker GC, and compare init-array callbacks with a
+# static-table walk. The receiver fixture checks only the frontend ABI, not JIT
+# specialization. Disable the unrelated wrapper passes to keep this standalone.
+# Cover omitted, selective, and empty configurations with ctors on and off.
+#
+#--- run.py
+import os
+import subprocess
+import sys
+
+root = sys.argv[-1]
+clang = sys.argv[1:-1]
+os.chdir(root)
+
+def run(args):
+    subprocess.run(args, check=True, timeout=30)
+
+for mode in range(3):
+    option = []
+    if mode:
+        config = "smoke.cfg" if mode == 1 else "empty.cfg"
+        option = ["-mllvm", "-ejit-multi-version-funcs=" + config]
+    for ctors in range(2):
+        tag = "smoke-%d-%d" % (mode, ctors)
+        flags = ["-O1", "-ffunction-sections", "-fdata-sections",
+                 "-mllvm", "-enable-ejit-aot=false",
+                 "-mllvm", "-enable-ejit-global-ctors=" + str(ctors),
+                 "-mllvm", "-ejit-warn-no-specialization=false"]
+        run(clang + flags + option + ["-c", "smoke-a.cpp", "-o", tag + "-a.o"])
+        run(clang + flags + option + ["-c", "smoke-b.c", "-o", tag + "-b.o"])
+        run(clang + ["-O1", "-DMODE=" + str(mode), "-DCTORS=" + str(ctors),
+                     "-c", "smoke-runtime.c", "-o", tag + "-runtime.o"])
+        run(clang + ["-Wl,--gc-sections", "-Wl,-T,smoke.ld", tag + "-a.o",
+                     tag + "-b.o", tag + "-runtime.o", "-o", tag])
+        run(["./" + tag])
+#--- smoke-a.cpp
+__attribute__((ejit_entry)) int foo() { return 1; }
+__attribute__((ejit_entry)) int bar() { return 2; }
+#--- smoke-b.c
+__attribute__((ejit_entry)) int c_multiversion(void) { return 3; }
+__attribute__((ejit_entry)) int c_preserved(void) { return 4; }
+#--- smoke.cfg
+_Z3foov
+c_multiversion
+entry_in_another_tu
+#--- empty.cfg
+
+#--- smoke.ld
+SECTIONS {
+  .ejit_bitcode : ALIGN(8) {
+    __start_ejit_bitcode = .;
+    KEEP(*(.ejit_bitcode))
+    __stop_ejit_bitcode = .;
+  }
+}
+INSERT AFTER .data;
+#--- smoke-runtime.c
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+extern int strcmp(const char *, const char *);
+extern int puts(const char *);
+static const char *names[] = {"_Z3foov", "_Z3barv", "c_multiversion", "c_preserved"};
+static unsigned counts[4], bitcodes, errors;
+void ejit_register_version_policy(const char *name, uint32_t policy) {
+  for (unsigned i = 0; i < 4; ++i) {
+    if (strcmp(name, names[i])) continue;
+    unsigned expected = MODE == 1 && (i == 0 || i == 2) ? 1 : 2;
+    if (MODE == 0 || policy != expected) ++errors;
+    ++counts[i];
+    return;
+  }
+  ++errors;
+}
+void ejit_register_bitcode(const char *name, const void *data, uint64_t size) {
+  if (!name || !data || !size) ++errors;
+  ++bitcodes;
+}
+void ejit_register_symbol(const char *name, const void *address) {
+  if (!name || !address) ++errors;
+}
+struct Record { uint32_t type; const char *name1, *name2; const void *ptr; uint64_t size; };
+extern const struct Record __start_ejit_bitcode[], __stop_ejit_bitcode[];
+int main(void) {
+  if (bitcodes != (CTORS ? 4 : 0)) return 1;
+  for (unsigned i = 0; i < 4; ++i) {
+    if (counts[i] != (CTORS && MODE != 0 ? 1 : 0)) return 2;
+    counts[i] = 0;
+  }
+  unsigned records = 0;
+  bitcodes = 0;
+  for (const struct Record *r = __start_ejit_bitcode; r < __stop_ejit_bitcode; ++r) {
+    ++records;
+    if (r->type == 8) {
+      if (r->name2 || r->ptr) return 3;
+      ejit_register_version_policy(r->name1, (uint32_t)r->size);
+    } else if (r->type == 0) {
+      ejit_register_bitcode(r->name1, r->ptr, r->size);
+    }
+  }
+  if (bitcodes != 4 || records != (MODE ? 12 : 8)) return 4;
+  for (unsigned i = 0; i < 4; ++i)
+    if (counts[i] != (MODE ? 1 : 0)) return 5;
+  if (errors) return 6;
+  puts("PASS: two TUs, exact names, gc-sections, ctor/static parity");
+  return 0;
+}

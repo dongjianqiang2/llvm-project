@@ -848,6 +848,16 @@ public:
   void setRepresentativeSharingEnabled(bool enabled) {
     representativeSharingEnabled_ = enabled;
   }
+  using RepresentativeEntryCallback = bool (*)(void *, uint32_t);
+  void setRepresentativeEntryCallback(RepresentativeEntryCallback fn, void *ctx) {
+    representativeEntryFn_ = fn;
+    representativeEntryCtx_ = ctx;
+  }
+  bool representativeEntryEnabled(uint32_t funcIndex) const {
+    return representativeSharingEnabled() &&
+           (!representativeEntryFn_ ||
+            representativeEntryFn_(representativeEntryCtx_, stripReqTier(funcIndex)));
+  }
   bool representativeSharingEnabled() const {
     return state_ ? state_->representativeSharingEnabled.loadAcquire() != 0
                   : representativeSharingEnabled_;
@@ -1783,6 +1793,8 @@ private:
   EJitCompileMode configuredMode_ = EJitCompileMode::Async;
   bool codeSharingEnabled_ = false;
   bool representativeSharingEnabled_ = false;
+  RepresentativeEntryCallback representativeEntryFn_ = nullptr;
+  void *representativeEntryCtx_ = nullptr;
   bool requestAttemptsEnabled_ = false;
   bool isOwner_ = false;
   IcacheFillMidpointHook icacheFillMidpointHook_ = nullptr;

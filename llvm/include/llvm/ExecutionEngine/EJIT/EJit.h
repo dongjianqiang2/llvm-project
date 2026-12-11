@@ -86,6 +86,7 @@ public:
   /// ejit_init) so the running worker never races a registry write.
   bool registerBitcode(const std::string &funcName, const uint8_t *data,
                        size_t size);
+  bool registerVersionPolicy(const std::string &funcName, uint32_t policy);
   bool registerPeriodArray(const std::string &periodName,
                            const std::string &varName, void *baseAddr,
                            uint64_t arraySize);
@@ -127,6 +128,11 @@ public:
   /// Print the registered registry (bitcodes, period arrays, static vars) and
   /// funcIndex/lifecycle counts through EJIT_DIAG. For ejit_print_registry().
   void printRegistry() const;
+
+  /// Print the compile-time multi-version list (traditional-policy entries
+  /// only, name order) through EJIT_DIAG, 20 throttle ticks per line. For
+  /// ejit_print_version_policies().
+  void printVersionPolicies() const;
 
   /// Print the !ejit.metadata parsed from \p funcName's registered bitcode
   /// (ejit_entry marker, period_arr_ind slots, period arrays, period_const field

@@ -1936,7 +1936,7 @@ bool EJitSharedTaskPool::serviceDeferredAdmission() {
       Req.generation == state_->generation.loadAcquire() && versionsCurrent(Req);
   const bool Queued =
       Current &&
-      (state_->representativeSharingEnabled.loadAcquire() ? queueOwnerPgo(Req)
+      (representativeEntryEnabled(Req.funcIndex) ? queueOwnerPgo(Req)
                                                           : queuePush(Req));
   if (Queued) {
     A->flags.storeRelaxed((A->flags.loadRelaxed() & ~EJitAttemptWaitingAdmission) |
@@ -5408,8 +5408,9 @@ EJitSharedTaskPool::compileOrGetValidated(
   // True miss: continue the slow path with the caller's fallback.
   R.fnPtr = fallback;
   const bool TrackAttempt = state_->requestAttemptsEnabled.loadAcquire() != 0;
+  const bool Representative = representativeEntryEnabled(funcIndex);
   const bool EnqueuePeerCandidate = TrackAttempt && !isOwner_ &&
-      state_->representativeSharingEnabled.loadAcquire() != 0;
+      Representative;
   if (TrackAttempt && (state_->mode.loadAcquire() !=
                            static_cast<uint32_t>(EJitCompileMode::Async) ||
                        state_->pgoEnabled.loadAcquire() == 0)) {
@@ -5427,7 +5428,8 @@ EJitSharedTaskPool::compileOrGetValidated(
     // member whose FIRST attempt was coalesced by the representative's pending
     // Tier-1 must still be recorded as a waiter of the group generation (its
     // later wake-up is what turns it into a shared-code consumer).
-    if (!EnqueuePeerCandidate && state_->pgoEnabled.loadAcquire() != 0 &&
+    if ((!representativeEntryFn_ || Representative) && !EnqueuePeerCandidate &&
+        state_->pgoEnabled.loadAcquire() != 0 &&
         samplingAdmissionFn_ &&
         samplingAdmissionFn_(samplingAdmissionCtx_, funcIndex, dims, numDims,
                              boundCount, 0) ==
@@ -5559,7 +5561,8 @@ EJitSharedTaskPool::compileOrGetValidated(
   // the per-function in-flight slot and never enters the queue. The hook is
   // unset by default, so a pool without representative sharing keeps the exact
   // legacy path.
-  if (pgoForRequest && samplingAdmissionFn_) {
+  if ((!representativeEntryFn_ || Representative) && pgoForRequest &&
+      samplingAdmissionFn_) {
     const SamplingAdmission Admission =
         samplingAdmissionFn_(samplingAdmissionCtx_, funcIndex, dims, numDims,
                              boundCount, Req.attemptToken);
@@ -5854,7 +5857,10 @@ bool EJitSharedTaskPool::serviceCodeBatchRequest() {
   autoTier2PublishPending_ = false;
   autoTier2PublishRetryDelay_ = 0;
   const bool Ok = flushPendingPublishes();
-  if (!Ok && state_->representativeSharingEnabled.loadAcquire()) {
+  if (!Ok && std::any_of(pendingPublishes_.begin(), pendingPublishes_.end(),
+                        [&](const PendingPublish &P) {
+                          return representativeEntryEnabled(P.req.funcIndex);
+                        })) {
     autoTier2PublishPending_ = !pendingPublishes_.empty();
     autoTier2PublishRetryDelay_ = 8;
   }
@@ -5881,8 +5887,11 @@ bool EJitSharedTaskPool::serviceAutoTier2Publish() {
   // Legacy PGO still honors the finite queue prefix at the first linked T2;
   // the serial-number comparison also handles the uint32_t position wrap.
   const uint32_t Dequeued = state_->dequeuePos.loadAcquire();
-  const bool Representative =
-      state_->representativeSharingEnabled.loadAcquire();
+  const bool Representative = std::any_of(
+      pendingPublishes_.begin(), pendingPublishes_.end(),
+      [&](const PendingPublish &P) {
+        return representativeEntryEnabled(P.req.funcIndex);
+      });
   if (!Representative &&
       static_cast<int32_t>(Dequeued - autoTier2PublishBoundary_) < 0)
     return false;
@@ -5990,7 +5999,8 @@ void EJitSharedTaskPool::runCompile(const EJitCompileRequest &req,
   };
   auto isMemberTier2 = [&]() {
     RequestAttemptSnapshot Status;
-    return samplingAdmissionFn_ && tier == kEJitTierPgoUse &&
+    return (!representativeEntryFn_ || representativeEntryEnabled(realFuncIndex)) &&
+           samplingAdmissionFn_ && tier == kEJitTierPgoUse &&
            requestAttemptStatus(req.attemptToken, Status) &&
            !(Status.flags & EJitAttemptHoldsAdmission);
   };
@@ -6078,7 +6088,7 @@ void EJitSharedTaskPool::runCompile(const EJitCompileRequest &req,
     return;
   }
   if (tier == kEJitTierCandidate) {
-    if (state_->representativeSharingEnabled.loadAcquire() &&
+    if (representativeEntryEnabled(realFuncIndex) &&
         samplingAdmissionFn_) {
       auto Admit = [&] {
         return samplingAdmissionFn_(samplingAdmissionCtx_, realFuncIndex,

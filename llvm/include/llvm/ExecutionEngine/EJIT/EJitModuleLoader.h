@@ -37,6 +37,15 @@ public:
   bool registerBitcode(const std::string &funcName, const uint8_t *data,
                        size_t size);
 
+  /// Compile-time allowlist policy. Registration is immutable after startup;
+  /// repeated identical records are allowed, contradictory records rejected.
+  bool registerVersionPolicy(const std::string &funcName, uint32_t policy);
+  uint32_t getVersionPolicy(uint32_t funcIdx) const;
+  uint64_t versionPolicyFingerprint() const;
+  /// Registered policy entries ordered by function name; INHERIT entries are
+  /// absent (the init-selected route). For ejit_print_version_policies().
+  std::vector<std::pair<std::string, uint32_t>> versionPoliciesByName() const;
+
   /// Dense-funcIndex bitcode lookup for the cache-miss path.
   Expected<StringRef> getBitcodeByFuncIdx(uint32_t funcIdx) const;
 
@@ -69,6 +78,11 @@ private:
   /// stable regardless of registration order or count and matches the value the
   /// wrapper backfills into its per-function global.
   std::unordered_map<uint32_t, Entry> entriesByFuncIdx_;
+  struct VersionPolicyEntry {
+    std::string funcName;
+    uint32_t policy;
+  };
+  std::unordered_map<uint32_t, VersionPolicyEntry> versionPolicies_;
   mutable std::unordered_map<uint32_t, FuncMeta> funcMetaCache_;
 };
 

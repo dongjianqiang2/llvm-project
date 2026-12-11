@@ -110,6 +110,8 @@ enum class CompileTier : uint8_t {
 
 struct EJitFoldSnapshot;
 struct SpecializationContext {
+  /// Override the init-selected optimizer for an explicitly traditional entry.
+  bool traditionalVersion = false;
   std::string fnName;
   uint64_t cacheKey = 0;
   std::string diagnosticSource;

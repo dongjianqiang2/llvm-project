@@ -319,6 +319,20 @@ void ejit_register_bitcode(const char *funcName, const uint8_t *bitcodeData,
   }
 }
 
+void ejit_register_version_policy(const char *funcName, uint32_t policy) {
+  bool Accepted = false;
+  if (funcName && *funcName && policy <= EJIT_VERSION_POLICY_SELECTED)
+    Accepted = gEJIT
+                   ? gEJIT->registerVersionPolicy(funcName, policy)
+                   : EJitRegistrationStore::instance().registerVersionPolicy(
+                         funcName, policy);
+  if (!Accepted)
+    EJitRegistrationStore::instance().recordError(
+        EJIT_ERR_INVALID_PARAM,
+        "version policy registration rejected (invalid, conflicting, or frozen)",
+        funcName ? funcName : "");
+}
+
 void ejit_register_period_array(const char *periodName, const char *varName,
                                 void *baseAddr, uint64_t arraySize) {
   EJIT_DIAG_VERBOSE("register_period_array period=%s var=%s size=%llu",
@@ -1547,6 +1561,14 @@ void ejit_print_registry(void) {
     return;
   }
   gEJIT->printRegistry();
+}
+
+void ejit_print_version_policies(void) {
+  if (!gEJIT) {
+    EJIT_DIAG_RAW("print_version_policies: not initialized");
+    return;
+  }
+  gEJIT->printVersionPolicies();
 }
 
 void ejit_print_func_meta(const char *funcName) {

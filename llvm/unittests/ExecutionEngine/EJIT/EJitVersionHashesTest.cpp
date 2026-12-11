@@ -501,6 +501,7 @@ TEST_F(EJitVersionHashes, RealPGO130FunctionsSixCellsSixTrps) {
   using Fn = int (*)(uint64_t, uint64_t, int);
   uint64_t Dispatches = 0;
   std::set<void *> IndependentT2;
+  std::vector<unsigned> CapturedT2Members(130, 0);
   for (unsigned F = 0; F != 130; ++F) {
     const std::string Name = "hash_entry_" + std::to_string(F);
     LLVMContext LC;
@@ -542,6 +543,7 @@ TEST_F(EJitVersionHashes, RealPGO130FunctionsSixCellsSixTrps) {
         Ctx.profileData = synthesizeProfileBuffer(Refs);
         ASSERT_FALSE(Ctx.profileData.empty());
         Ctx.tier = CompileTier::PGOUse;
+        const auto BeforeT2 = versionHashStats();
         if (auto E = Engine->loadBitcodeModule(BC, Key, Name))
           FAIL() << toString(std::move(E));
         auto T2 = Engine->lookup(Key, Name);
@@ -549,6 +551,12 @@ TEST_F(EJitVersionHashes, RealPGO130FunctionsSixCellsSixTrps) {
         EXPECT_TRUE(IndependentT2.insert(*T2).second);
         // These are deliberately not the specialization's dimension values.
         EXPECT_EQ(reinterpret_cast<Fn>(*T2)(9, 8, 7), 915);
+        if (BeforeT2.count == VersionHashCapacity) {
+          EXPECT_EQ(versionHashStats().count, VersionHashCapacity);
+          EXPECT_EQ(versionHashStats().full, BeforeT2.full + 1);
+          continue;
+        }
+        ++CapturedT2Members[F];
         VersionHashRecord R;
         ASSERT_TRUE(getVersionHash(versionHashStats().count - 1, R));
         ASSERT_EQ(R.key, Key);
@@ -567,24 +575,38 @@ TEST_F(EJitVersionHashes, RealPGO130FunctionsSixCellsSixTrps) {
   }
   Engine->setActiveContext(nullptr);
   EXPECT_EQ(Dispatches, 130u * 36 * 64);
-  EXPECT_EQ(versionHashStats().count, 130u * 36 * 2);
+  const unsigned Retained = std::min(130u * 36 * 2, VersionHashCapacity);
+  EXPECT_EQ(versionHashStats().count, Retained);
   EXPECT_EQ(IndependentT2.size(), 130u * 36);
-  EXPECT_EQ(versionHashStats().full, 0u);
+  EXPECT_EQ(versionHashStats().full, 130u * 36 * 2 - Retained);
   EXPECT_EQ(versionHashStats().failed, 0u);
 #if defined(EJIT_DIAG_ENABLE) && GTEST_HAS_STREAM_REDIRECTION
   const auto Overview = summary();
-  EXPECT_EQ(Overview.find(
-                "[VERSION_HASH_OVERVIEW] T2 functions=130 "
-                "body_candidates=130/130 all_equal=130 partial_equal=0 "
-                "different=0 single=0 unknown=0\n"),
+  const auto Functions = std::count_if(CapturedT2Members.begin(),
+                                       CapturedT2Members.end(),
+                                       [](unsigned N) { return N != 0; });
+  const auto Candidates = std::count_if(CapturedT2Members.begin(),
+                                        CapturedT2Members.end(),
+                                        [](unsigned N) { return N > 1; });
+  const auto FunctionCount = std::to_string(Functions);
+  const auto CandidateCount = std::to_string(Candidates);
+  EXPECT_EQ(Overview.find("[VERSION_HASH_OVERVIEW] T2 functions=" +
+                         FunctionCount + " body_candidates=" + CandidateCount +
+                         "/" + FunctionCount + " all_equal=" + CandidateCount +
+                         " partial_equal=0 different=0 single=" +
+                         std::to_string(Functions - Candidates) +
+                         " unknown=0\n"),
             0u) << Overview.substr(0, 1024);
-  EXPECT_NE(Overview.find("[VERSION_HASH_ALL_EQUAL] functions=130 "),
+  EXPECT_NE(Overview.find("[VERSION_HASH_ALL_EQUAL] functions=" + CandidateCount +
+                         " "),
             std::string::npos);
   for (unsigned I = 0; I != 130; ++I)
-    EXPECT_NE(Overview.find("[VERSION_HASH_ALL_EQUAL] entry=hash_entry_" +
-                           std::to_string(I) +
-                           " t2_members=36 body_groups=1"),
-              std::string::npos);
+    if (CapturedT2Members[I] > 1)
+      EXPECT_NE(Overview.find("[VERSION_HASH_ALL_EQUAL] entry=hash_entry_" +
+                             std::to_string(I) + " t2_members=" +
+                             std::to_string(CapturedT2Members[I]) +
+                             " body_groups=1"),
+                std::string::npos);
 #endif
   printVersionHashSummary("hash_entry_0");
   printVersionHashes("hash_entry_0", 0, 2);

@@ -85,6 +85,16 @@ inline void ejitDiagPrintThrottle() {
 #endif
 }
 
+/// Same contract as ejitDiagPrintThrottle() with an explicit tick count, for
+/// dumps whose lines are short enough to need less than the default margin.
+inline void ejitDiagPrintThrottle(unsigned Ticks) {
+#if defined(EJIT_DIAG_ENABLE) && defined(EJIT_FREESTANDING) &&                  \
+    EJIT_DIAG_PRINT_THROTTLE_TICKS > 0
+  if (gEJitDiagLevel >= EJIT_LOG_LVL_INFO)
+    (void)SRE_TaskDelay(Ticks);
+#endif
+}
+
 /// Integer permille (used / reserved * 1000) for diagnostic "usage"
 /// rendering: freestanding-safe (no FPU), 0 when reserved == 0, truncating
 /// (never rounds up). The caller prints it as permille/10 "." permille%10.

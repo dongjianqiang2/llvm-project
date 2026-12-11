@@ -42,10 +42,19 @@ paging. Existing `REUSE_DIAG` interfaces still explain sharing decisions.
 ## Candidate budget fallback
 
 `GROUP_BUDGET` is a rejected classification, not a compiled version. The
-candidate directory defaults remain 4096 groups and 16 MiB of identity data;
+candidate directory defaults are 4096 groups and 24 MiB of identity data;
 either bound can reject a new group. `[REUSE_BUDGET]` prints which bound was
 reached, current use, limits and the requested identity size. Exact matches
 to existing groups are still admitted when the directory is full.
+
+Only the first four candidate budget rejections per runtime automatically print
+their candidate/admission diagnostics. The fourth also announces suppression.
+Later rejections still contribute to `ejit_reuse_diag_print_summary()` and the
+bounded recent-record capture printed by `ejit_reuse_diag_print()`. This is
+console throttling, not a successful compilation or a global admission stop.
+The separate final-code identity budget remains 16 MiB. Both identity budgets
+account retained data as it grows; neither reserves that entire size at init,
+and allocator/container overhead and temporary compiler allocations are extra.
 
 An exact rejected request stays on AOT without repeatedly entering the worker
 queue. The rejection includes function, dimensions, configuration generations
@@ -65,8 +74,12 @@ Records reuse otherwise-free slots in the bounded request table. Active work
 has priority and can evict a rejection if no other free slot remains; `evicted`
 makes this loss of suppression visible. The default 8192-slot table covers
 130 x 6 x 6 rejected identities without eviction. A budget rejection still
-means that member has no JIT version; this fix does not enlarge memory budgets
-or silently switch to independent compilation.
+means that member has no JIT version; it does not silently switch to independent
+compilation. The 24 MiB change increases only the candidate identity budget.
+
+Version-hash diagnostic capture is separate and defaults to 2000 records in
+this branch. T1 and T2 both consume records. A full hash table skips additional
+capture without blocking compilation, sampling or representative reuse.
 
 This change uses shared-pool ABI 32. Rebuild/relink the EJIT package consistently
 on all participating cores and restart; do not mix it with an ABI-31 image.

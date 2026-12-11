@@ -94,7 +94,7 @@ until `done=1`, using the same capture generation.
 The limit counts version records, not functions or log lines: 128 records can
 represent only 64 functions when each has one T1 and one T2. Multiple dimensions
 and retries can add more records per function. There is no 64-function print cap;
-the capture store remains bounded at 16,384 records. Summary counts are separate.
+the capture store remains bounded at 2,000 records. Summary counts are separate.
 Detailed output now uses the existing SRE delay after each printed data line to
 reduce serial-buffer drops. A full dump can be long and slow; run it after warmup
 on the compiler core, not the business core. Records appended during printing
@@ -215,13 +215,14 @@ node contents and helper definitions can differ even when the entry text matches
 
 ## Bounds and correlation
 
-The worker-local arena holds 16,384 append-only rows, approximately 13.4 MiB
+The worker-local arena holds 2,000 append-only rows, approximately 1.63 MiB
 with the current 64-bit record layout. The printer reports exact storage_bytes.
 Optional per-T2 folded-value snapshots have a separate, disabled-by-default
 budget; see [fold snapshots](EJIT_FOLD_SNAPSHOTS.md) for actual sharing and
 BASE/member field diagnostics.
-130 entries x 6 cells x 6 TRPs x 2 tiers requires 9,360 rows. Retries and later
-generations consume additional rows. Full storage increments `full` without
+130 entries x 6 cells x 6 TRPs x 2 tiers requires 9,360 rows, so the default
+capture does not cover that entire workload. Retries and later generations
+consume additional rows. Full storage increments `full` without
 overwriting earlier evidence; it never blocks compilation. IR and assembly
 texts are not retained. IR cloning and summary maps use additional temporary
 memory, so arena size is not peak memory.

@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 SCRIPT = Path(__file__).with_name("lipo.py")
 OPTIONAL_APIS = (
+    "ejit_register_version_policy",
+    "ejit_print_version_policies",
     "ejit_init_pgo_preserved",
     "ejit_version_hash_enable",
     "ejit_print_version_hashes",

@@ -6,15 +6,72 @@
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/ExecutionEngine/EJIT/EJitFuncRegistry.h"
 #include "llvm/ExecutionEngine/EJIT/EJitLifecycleRegistry.h"
+#include "llvm/ExecutionEngine/EJIT/EJitRegistryEntry.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include <algorithm>
 
 using namespace llvm;
 using namespace llvm::ejit;
+
+bool EJitModuleLoader::registerVersionPolicy(const std::string &funcName,
+                                            uint32_t policy) {
+  if (funcName.empty() || policy > EJIT_VERSION_POLICY_SELECTED)
+    return false;
+  uint32_t idx = EJitFuncRegistry::instance().resolveAssign(funcName);
+  if (idx == kEJitInvalidFuncIndex)
+    return false;
+  auto Inserted = versionPolicies_.emplace(
+      idx, VersionPolicyEntry{funcName, policy});
+  return Inserted.second ||
+         (Inserted.first->second.funcName == funcName &&
+          Inserted.first->second.policy == policy);
+}
+
+uint32_t EJitModuleLoader::getVersionPolicy(uint32_t funcIdx) const {
+  auto It = versionPolicies_.find(funcIdx);
+  return It == versionPolicies_.end() ? uint32_t(EJIT_VERSION_POLICY_INHERIT)
+                                     : It->second.policy;
+}
+
+uint64_t EJitModuleLoader::versionPolicyFingerprint() const {
+  if (versionPolicies_.empty())
+    return 0;
+  std::vector<const VersionPolicyEntry *> Ordered;
+  Ordered.reserve(versionPolicies_.size());
+  for (const auto &KV : versionPolicies_)
+    Ordered.push_back(&KV.second);
+  std::sort(Ordered.begin(), Ordered.end(), [](const auto *A, const auto *B) {
+    return A->funcName < B->funcName;
+  });
+  uint64_t Hash = 14695981039346656037ULL;
+  auto Add = [&](uint8_t Byte) {
+    Hash ^= Byte;
+    Hash *= 1099511628211ULL;
+  };
+  for (const auto *Entry : Ordered) {
+    for (unsigned char Byte : Entry->funcName)
+      Add(Byte);
+    Add(0);
+    Add(static_cast<uint8_t>(Entry->policy));
+  }
+  return Hash ? Hash : 1;
+}
+
+std::vector<std::pair<std::string, uint32_t>>
+EJitModuleLoader::versionPoliciesByName() const {
+  std::vector<std::pair<std::string, uint32_t>> Out;
+  Out.reserve(versionPolicies_.size());
+  for (const auto &KV : versionPolicies_)
+    Out.emplace_back(KV.second.funcName, KV.second.policy);
+  std::sort(Out.begin(), Out.end(),
+            [](const auto &A, const auto &B) { return A.first < B.first; });
+  return Out;
+}
 
 bool EJitModuleLoader::registerBitcode(const std::string &funcName,
                                        const uint8_t *data, size_t size) {

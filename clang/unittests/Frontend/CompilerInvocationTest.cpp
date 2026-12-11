@@ -165,6 +165,51 @@ TEST(CompilerInvocationTest, CopyOnWriteAssignment) {
   EXPECT_EQ(B.getFrontendOpts().OutputFile, "x.o");
 }
 
+TEST_F(CommandLineTest, EJITMultiVersionListDependencyRoundTrip) {
+  for (StringRef Spelling :
+       {"-ejit-multi-version-funcs", "--ejit-multi-version-funcs"}) {
+    for (bool Joined : {false, true}) {
+      const char *Path = "config dir/list#$.cfg";
+      SmallVector<const char *, 4> Args = {"-mllvm"};
+      if (Joined)
+        Args.push_back((*this)(Spelling + "=" + Path));
+      else {
+        Args.push_back((*this)(Spelling));
+        Args.push_back("-mllvm");
+        Args.push_back(Path);
+      }
+      CompilerInvocation First, Second;
+      ASSERT_TRUE(CompilerInvocation::CreateFromArgs(First, Args, *Diags));
+      const auto &Deps = First.getDependencyOutputOpts().ExtraDeps;
+      ASSERT_EQ(Deps.size(), 1u);
+      EXPECT_EQ(Deps[0].first, Path);
+      EXPECT_EQ(Deps[0].second, EDK_EJITMultiVersionList);
+
+      SmallVector<const char *, 32> Generated;
+      First.generateCC1CommandLine(Generated, *this);
+      EXPECT_THAT(Generated, Not(Contains(StrEq("-fdepfile-entry"))));
+      ASSERT_TRUE(
+          CompilerInvocation::CreateFromArgs(Second, Generated, *Diags));
+      EXPECT_EQ(Second.getDependencyOutputOpts().ExtraDeps, Deps);
+      EXPECT_EQ(Second.getFrontendOpts().LLVMArgs,
+                First.getFrontendOpts().LLVMArgs);
+    }
+  }
+}
+
+TEST_F(CommandLineTest, EJITMultiVersionListIgnoresOtherBackendOptions) {
+  const char *Args[] = {"-mllvm", "-ejit-multi-version-funcs-extra=other.cfg",
+                        "-mllvm", "-unrelated=another.cfg"};
+  ASSERT_TRUE(CompilerInvocation::CreateFromArgs(Invocation, Args, *Diags));
+  EXPECT_TRUE(Invocation.getDependencyOutputOpts().ExtraDeps.empty());
+}
+
+TEST_F(CommandLineTest, EJITMultiVersionListEmptyPathAddsNoDependency) {
+  const char *Args[] = {"-mllvm", "-ejit-multi-version-funcs="};
+  ASSERT_TRUE(CompilerInvocation::CreateFromArgs(Invocation, Args, *Diags));
+  EXPECT_TRUE(Invocation.getDependencyOutputOpts().ExtraDeps.empty());
+}
+
 // Boolean option with a keypath that defaults to true.
 // The only flag with a negative spelling can set the keypath to false.
 

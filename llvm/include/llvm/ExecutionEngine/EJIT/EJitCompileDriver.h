@@ -98,6 +98,7 @@ public:
     size_t candidateBindings = 0;
     size_t pendingCandidateBorrows = 0;
     uint64_t candidateBudgetDefers = 0;
+    uint32_t candidateBudgetLogs = 0;
     std::vector<uint64_t> pendingCandidateAttempts;
     size_t groupHandles = 0;
     size_t timeoutCounts = 0;
@@ -180,6 +181,7 @@ public:
 #endif
 
 private:
+  bool representativeEntryEnabled(uint32_t funcIndex) const;
   /// A dequeued request has already passed the shared-record boundary.
   void *compileNowValidated(const EJitCompileRequest &req);
   static bool taskpoolCompileThunk(void *ctx, const EJitCompileRequest &req,
@@ -391,9 +393,11 @@ private:
     bool needsReclassification = false;
     EJitRepresentativeDiagOutcome outcome = EJitRepresentativeDiagOutcome::Pending;
     EJitRepresentativeDiagReason reason = EJitRepresentativeDiagReason::Unclassified;
+    bool logAdmissionFailure = true;
   };
   std::unique_ptr<EJitCandidateDirectory> candidateDirectory_;
   std::unordered_map<uint64_t, CandidateBinding> candidateBindings_;
+  uint32_t candidateBudgetLogs_ = 0;
   uint64_t representativeWaiterCursor_ = 0;
   bool representativePublishedLocked(const EJitGroupHandle &Group) const;
 #ifdef EJIT_SRE_TASKPOOL_TESTING

@@ -474,6 +474,48 @@ TEST(EJitCandidateDirectory, ExactIdentityByteLimitKeepsExistingMatch) {
   checkFullCandidateDirectory(/*ExhaustGroups=*/false);
 }
 
+TEST(EJitCandidateDirectory, DefaultByteBudgetGrowsBeyond16MiBAndStopsAt24MiB) {
+  constexpr uint64_t MiB = 1024 * 1024;
+  EXPECT_EQ(EJitCandidateLimits{}.maxIdentityBytes, 24 * MiB);
+  EXPECT_EQ(EJitCandidateLimits{}.maxGroups, 4096u);
+  EXPECT_EQ(EJitPreparedCodeLimits{}.maxIdentityBytes, 16 * MiB);
+  auto TSM = parse("define i32 @f() { ret i32 7 }");
+  EJitCandidateDirectory Directory;
+  TSM.withModuleDo([&](Module &M) {
+    auto *Data = ConstantDataArray::getString(
+        M.getContext(), std::string(512 * 1024, 'x'), false);
+    auto *G = new GlobalVariable(M, Data->getType(), true,
+                                GlobalValue::PrivateLinkage, Data, "table");
+    G->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+    uint64_t FirstGroup = 0;
+    bool Full = false;
+    for (unsigned I = 0; I != 64; ++I) {
+      PgoFunctionSchema Schema{"f", I + 1, 2, 1, 0, 0, 0};
+      auto Result = Directory.classify(M, scope(), {}, {Schema});
+      if (!Result) {
+        const std::string Detail = toString(Result.takeError());
+        EXPECT_NE(Detail.find("total identity bytes"), std::string::npos);
+        EXPECT_NE(Detail.find("maxIdentityBytes=25165824"), std::string::npos);
+        Full = true;
+        break;
+      }
+      EXPECT_FALSE(Result->existing);
+      if (!I)
+        FirstGroup = Result->groupId;
+    }
+    ASSERT_TRUE(Full);
+    EXPECT_GT(Directory.identityBytes(), 16 * MiB);
+    EXPECT_LE(Directory.identityBytes(), 24 * MiB);
+    EXPECT_LT(Directory.groupCount(), EJitCandidateLimits{}.maxGroups);
+    const uint64_t Bytes = Directory.identityBytes();
+    PgoFunctionSchema FirstSchema{"f", 1, 2, 1, 0, 0, 0};
+    auto Hit = cantFail(Directory.classify(M, scope(), {}, {FirstSchema}));
+    EXPECT_TRUE(Hit.existing);
+    EXPECT_EQ(Hit.groupId, FirstGroup);
+    EXPECT_EQ(Directory.identityBytes(), Bytes);
+  });
+}
+
 TEST(EJitCandidateDirectory,
      HundredEntriesKeepExactHitsAfterConfiguredGroupLimit) {
   constexpr unsigned Entries = 100, Versions = 10;
