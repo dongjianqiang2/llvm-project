@@ -42,6 +42,7 @@ struct EJitTieredCodePoolStats {
 class PeriodArrayRegistry;
 class EJitRuntimeState;
 struct EJitSharedTaskPoolState;
+struct EJitAsanCapture;
 struct EJitVpFunctionInfo; // defined in EJitOptimizer.h (value-profile capture)
 enum class CompileTier : uint8_t;
 
@@ -98,6 +99,16 @@ enum class CompileTier : uint8_t {
 struct SpecializationContext {
   std::string fnName;
   uint64_t cacheKey = 0;
+#ifdef EJIT_ASAN
+  EJitAsanCapture *asanCapture = nullptr;
+  /// The ASAN-mode flag (set from config_.enableAsan / ejit_init_asan).
+  /// Compiles insert the entry stub for the capture's bound records AND
+  /// stay annotation-blind: period_const and bound-pointee folds are
+  /// suppressed so the version computes from real loads and annotation
+  /// errors cannot corrupt business results (dimension substitution is
+  /// not annotation-driven and still folds).
+  bool asanMode = false;
+#endif
   struct DimInfo {
     std::string periodName;
     uint8_t cellIdx;

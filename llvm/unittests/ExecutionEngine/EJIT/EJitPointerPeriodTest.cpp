@@ -1594,3 +1594,104 @@ TEST(EJitPointerPeriod, LightweightOnlinePgoRecompilesWithoutBoundsOrLookup) {
 TEST(EJitPointerPeriod, LightweightNonzeroOnlinePgoRecompilesWithoutBounds) {
   runOnlinePgoLifecycle(true, 1);
 }
+
+#if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE) && \
+    defined(EJIT_ASAN)
+// ASAN has priority over online-PGO and the audit tier flow: in audit
+// builds plain ejit_init defaults the flow on (an Instrumented version,
+// then a Tier-2 recompile); ejit_init_asan must suppress both gates —
+// every compile is a plain Baseline and the pool never publishes a PGO
+// Tier-1.
+TEST(EJitPointerPeriod, AsanModeSuppressesProfileStages) {
+  InitializeNativeTarget();
+  InitializeNativeTargetAsmPrinter();
+  PointerFixture Fixture(10);
+  LLVMContext Ctx;
+  auto M = Fixture.module(Ctx);
+  ASSERT_NE(M, nullptr);
+  selectElementZero(*M, Fixture);
+  useLiveSlotStores(*M, Fixture, 0);
+  auto JTMB = orc::JITTargetMachineBuilder::detectHost();
+  ASSERT_TRUE(static_cast<bool>(JTMB));
+  auto Layout = JTMB->getDefaultDataLayoutForTarget();
+  ASSERT_TRUE(static_cast<bool>(Layout));
+  M->setDataLayout(*Layout);
+  std::string Bitcode;
+  raw_string_ostream OS(Bitcode);
+  WriteBitcodeToFile(*M, OS);
+  OS.flush();
+
+  auto Reset = [] {
+    ejit_shutdown();
+    EJitLifecycleRegistry::instance().reset();
+    EJitFuncRegistry::instance().reset();
+    EJitRegistrationStore::instance().consume();
+    EJitRegistrationStore::instance().consumeError();
+  };
+  Reset();
+  struct RuntimeCleanup {
+    decltype(Reset) &ResetState;
+    ~RuntimeCleanup() { ResetState(); }
+  } Cleanup{Reset};
+  uint32_t CellDim = kEJitInvalidDimType, Func = 0;
+  auto Register = [&] {
+    CellDim = kEJitInvalidDimType;
+    Func = 0;
+    ejit_register_lifecycle("cell", &CellDim);
+    ejit_register_funcindex("probe", &Func);
+    auto &Store = EJitRegistrationStore::instance();
+    Store.registerBitcode("probe",
+                          reinterpret_cast<const uint8_t *>(Bitcode.data()),
+                          Bitcode.size());
+    Store.registerPeriodArray("cell", "cfg", &Fixture.Pointer, 0);
+  };
+  auto Compile = [&](std::string &Out, bool &Ok) {
+    const ejit_dim_pair_t Dim{CellDim, 1};
+    void *Fn = nullptr;
+    uint32_t Bucket = 0;
+    ejit_status_t Status = EJIT_ERR_NOT_ACTIVE;
+    testing::internal::CaptureStdout();
+    const auto Deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (std::chrono::steady_clock::now() < Deadline) {
+      Fn = nullptr;
+      Status = ejit_taskpool_compile_or_get(Func, &Dim, 1, &Fn, &Bucket);
+      if (Status == EJIT_OK && Fn)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Ok = (Status == EJIT_OK && Fn);
+    // The worker's publish-time diagnostics may trail the slot becoming
+    // visible; give them a beat before the capture closes.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Out = testing::internal::GetCapturedStdout();
+    if (Ok)
+      ejit_taskpool_release_read(Bucket);
+  };
+
+  // Control: plain init arms the audit tier flow.
+  Register();
+  ASSERT_NE(CellDim, kEJitInvalidDimType);
+  ASSERT_EQ(ejit_init(nullptr), EJIT_OK);
+  ASSERT_EQ(ejit_activate("cell", 1), EJIT_OK);
+  std::string Plain;
+  bool PlainOk = false;
+  Compile(Plain, PlainOk);
+  EXPECT_TRUE(PlainOk);
+  EXPECT_NE(Plain.find("tier=1"), std::string::npos);
+  EXPECT_NE(Plain.find("PGO Tier-1 published"), std::string::npos);
+
+  Reset();
+  Register();
+  // Payload: ASAN mode keeps every compile a plain Baseline.
+  ASSERT_EQ(ejit_init_asan(nullptr), EJIT_OK);
+  ASSERT_EQ(ejit_activate("cell", 1), EJIT_OK);
+  std::string Asan;
+  bool AsanOk = false;
+  Compile(Asan, AsanOk);
+  EXPECT_TRUE(AsanOk);
+  EXPECT_NE(Asan.find("tier=0"), std::string::npos);
+  EXPECT_EQ(Asan.find("tier=1"), std::string::npos);
+  EXPECT_EQ(Asan.find("PGO Tier-1 published"), std::string::npos);
+}
+#endif
