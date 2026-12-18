@@ -3,6 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
+#ifdef EJIT_ASAN
+#include "EJitAsan.h"
+#include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
+#endif
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -214,8 +218,11 @@ evalWithAssumed(const Value *V, const EJitFreeDimAssumptions &Assumed,
 
   // Stop at the declaration's value boundary. Never evaluate the initializer
   // or transfer witness authorization to its input SSA value.
-  if (isEJitLocalFreeDim(V) && Assumed.values.contains(V))
-    return APInt(V->getType()->getIntegerBitWidth(), 0);
+  if (isEJitLocalFreeDim(V)) {
+    auto It = Assumed.values.find(V);
+    if (It != Assumed.values.end())
+      return APInt(V->getType()->getIntegerBitWidth(), It->second);
+  }
 
   if (const auto *PN = dyn_cast<PHINode>(V)) {
     auto It = Assumed.phiInputs.find(PN);
@@ -672,6 +679,50 @@ isBoundPeriodConstLoad(LoadInst *LI, const AssumedArgMap &BoundArguments,
 static bool offsetFitsInObject(const GlobalVariable *GV, uint64_t ByteOffset,
                                 Type *LoadTy, const DataLayout &DL);
 
+/// Metadata-free recognition of an annotated-field access: the pointer
+/// resolves to a constant element-relative field offset matching the GV's
+/// ejit_period_const_field metadata, and the access fits inside the field.
+/// Shared by the fold predicate (isPeriodConstLoad) and the final-module
+/// drift walk; the volatile/atomic and marker checks stay with the callers.
+static bool recognizesAnnotatedField(const Value *Ptr, Type *LoadTy,
+                                     const PeriodConstOffsetMap &FieldMap,
+                                     const DataLayout &DL,
+                                     const EJitFreeDimAssumptions &Assumed,
+                                     const GlobalVariable *&RootGV,
+                                     uint64_t &FieldOffset) {
+  RootGV = nullptr;
+  // v1.7 fallback for loads whose marker an earlier pass dropped. The recorded
+  // offsets are element-relative, so match on the field coordinate rather than
+  // the total offset from the global, and require the access to fit inside the
+  // field it starts at.
+  auto Off = ejitPeriodConstFieldOffset(Ptr, DL, RootGV);
+  if (!Off && usesLocalFreeDim(Ptr, Assumed)) {
+    RootGV = findRootGV(Ptr);
+    auto Witness = accumulateFullOffset(DL, Ptr, Assumed);
+    if (RootGV && Witness &&
+        offsetFitsInObject(RootGV, *Witness, LoadTy, DL)) {
+      Type *Element = RootGV->getValueType();
+      if (auto *Array = dyn_cast<ArrayType>(Element))
+        Element = Array->getElementType();
+      TypeSize Stride = DL.getTypeAllocSize(Element);
+      if (!Stride.isScalable() && Stride.getFixedValue())
+        Off = *Witness % Stride.getFixedValue();
+    }
+  }
+  if (!Off || !RootGV)
+    return false;
+  auto It = FieldMap.find(RootGV);
+  if (It == FieldMap.end() || !is_contained(It->second, *Off))
+    return false;
+  TypeSize AccessSize = DL.getTypeStoreSize(LoadTy);
+  if (AccessSize.isScalable() ||
+      !ejitAccessFitsPeriodConstField(RootGV, *Off,
+                                      AccessSize.getFixedValue(), DL))
+    return false;
+  FieldOffset = *Off;
+  return true;
+}
+
 /// Check whether a load is (or can be treated as) a period_const access.
 bool isPeriodConstLoad(const LoadInst *LI,
                            const PeriodConstOffsetMap &periodConstFieldMap,
@@ -686,36 +737,11 @@ bool isPeriodConstLoad(const LoadInst *LI,
   if (LI->hasMetadata(MD_EJIT_PERIOD_CONST))
     return true;
 
-  // v1.7 fallback for loads whose marker an earlier pass dropped. The recorded
-  // offsets are element-relative, so match on the field coordinate rather than
-  // the total offset from the global, and require the access to fit inside the
-  // field it starts at.
-  const GlobalVariable *RootGV = nullptr;
-  auto Off = ejitPeriodConstFieldOffset(LI->getPointerOperand(), DL, RootGV);
-  if (!Off && usesLocalFreeDim(LI->getPointerOperand(), Assumed)) {
-    RootGV = findRootGV(LI->getPointerOperand());
-    auto Witness = accumulateFullOffset(DL, LI->getPointerOperand(), Assumed);
-    if (RootGV && Witness &&
-        offsetFitsInObject(RootGV, *Witness, LI->getType(), DL)) {
-      Type *Element = RootGV->getValueType();
-      if (auto *Array = dyn_cast<ArrayType>(Element))
-        Element = Array->getElementType();
-      TypeSize Stride = DL.getTypeAllocSize(Element);
-      if (!Stride.isScalable() && Stride.getFixedValue())
-        Off = *Witness % Stride.getFixedValue();
-    }
-  }
-  if (Off && RootGV) {
-    auto It = periodConstFieldMap.find(RootGV);
-    if (It != periodConstFieldMap.end() && is_contained(It->second, *Off)) {
-      TypeSize AccessSize = DL.getTypeStoreSize(LI->getType());
-      if (!AccessSize.isScalable() &&
-          ejitAccessFitsPeriodConstField(RootGV, *Off, AccessSize.getFixedValue(),
-                                      DL))
-        return true;
-    }
-  }
-  return false;
+  const GlobalVariable *RootGV;
+  uint64_t FieldOffset;
+  return recognizesAnnotatedField(LI->getPointerOperand(), LI->getType(),
+                                  periodConstFieldMap, DL, Assumed, RootGV,
+                                  FieldOffset);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1709,7 +1735,7 @@ const uint8_t *findPeriodAbsoluteAddress(
     LoadInst *LI, const Function &F, const GVPeriodMap &gvMap,
     const PeriodConstOffsetMap &periodConstFieldMap, PeriodArrayRegistry &reg,
     const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
-    const PreservedPointerWitness *Witness) {
+    const PreservedPointerWitness *Witness, FoldSource *Source) {
   unsigned RejectionPriority = 0;
   auto Note = [&](const char *Reason, unsigned Priority = 1) {
     if (Witness && Witness->rejection &&
@@ -1744,6 +1770,7 @@ const uint8_t *findPeriodAbsoluteAddress(
 
   unsigned Matches = 0;
   const uint8_t *Candidate = nullptr;
+  FoldSource CandidateSource, DiscoveredSource, LightweightSource;
   // Kept apart so a discovered match never overrides or makes ambiguous a
   // match that exists without an allocation lookup.
   unsigned DiscoveredMatches = 0;
@@ -1811,6 +1838,7 @@ const uint8_t *findPeriodAbsoluteAddress(
             llvm::is_contained(FieldIt->second, FieldOffset) &&
             AccessSize <= std::numeric_limits<uintptr_t>::max() - Target) {
           Candidate = reinterpret_cast<const uint8_t *>(Target);
+          CandidateSource = {GV, PointeeBase};
           ++Matches;
           continue;
         }
@@ -1866,6 +1894,7 @@ const uint8_t *findPeriodAbsoluteAddress(
             periodConstFieldMap, DL, Assumed, Witness);
         if (!Rejection) {
           LightweightBases.push_back(PointeeBase);
+          LightweightSource = {GV, PointeeBase};
           continue;
         }
       } else if (!Bounds)
@@ -1896,9 +1925,11 @@ const uint8_t *findPeriodAbsoluteAddress(
       }
       if (Explicit) {
         Candidate = reinterpret_cast<const uint8_t *>(Target);
+        CandidateSource = {GV, PointeeBase};
         ++Matches;
       } else {
         DiscoveredCandidate = reinterpret_cast<const uint8_t *>(Target);
+        DiscoveredSource = {GV, PointeeBase};
         ++DiscoveredMatches;
       }
       continue;
@@ -1935,6 +1966,7 @@ const uint8_t *findPeriodAbsoluteAddress(
         continue;
     }
     Candidate = reinterpret_cast<const uint8_t *>(Target);
+    CandidateSource = {GV, 0};
     ++Matches;
   }
 
@@ -1944,8 +1976,11 @@ const uint8_t *findPeriodAbsoluteAddress(
   // authorized field; that alias/lifetime precondition is what prevents an
   // arbitrary map entry from winning. Cross-lifecycle or otherwise eligible
   // overlap remains ambiguous.
-  if (!Matches && DiscoveredMatches == 1)
+  if (!Matches && DiscoveredMatches == 1) {
+    if (Source)
+      *Source = DiscoveredSource;
     return DiscoveredCandidate;
+  }
   // Existing strict/legacy winners keep their precedence. A second global
   // name must not rescue strict rejection of the same pointer allocation.
   if (!Matches && !DiscoveredMatches && !LightweightBases.empty()) {
@@ -1963,6 +1998,8 @@ const uint8_t *findPeriodAbsoluteAddress(
         EJIT_DIAG_VERBOSE("period absolute load folded fn=%s "
                         "reason=lightweight-anchored-element-witness",
                         F.getName().str().c_str());
+      if (Source)
+        *Source = LightweightSource;
       return reinterpret_cast<const uint8_t *>(Target);
     }
     Note("ambiguous-lightweight-registration", 4);
@@ -1980,6 +2017,8 @@ const uint8_t *findPeriodAbsoluteAddress(
   }
   if (Matches != 1)
     return nullptr;
+  if (Source)
+    *Source = CandidateSource;
   return Candidate;
 }
 
@@ -1987,9 +2026,9 @@ Constant *tryReplacePeriodAbsoluteAddress(
     LoadInst *LI, const Function &F, const GVPeriodMap &gvMap,
     const PeriodConstOffsetMap &periodConstFieldMap, PeriodArrayRegistry &reg,
     const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
-    const PreservedPointerWitness *Witness) {
+    const PreservedPointerWitness *Witness, FoldSource *Source) {
   const uint8_t *Address = findPeriodAbsoluteAddress(
-      LI, F, gvMap, periodConstFieldMap, reg, DL, Assumed, Witness);
+      LI, F, gvMap, periodConstFieldMap, reg, DL, Assumed, Witness, Source);
   if (!Address)
     return nullptr;
   return Witness
@@ -2383,7 +2422,8 @@ Constant *tryReplacePhiWitness(
     LoadInst *LI, const GVPeriodMap &Globals, const PeriodConstOffsetMap &Fields,
     PeriodArrayRegistry &Registry, const DataLayout &DL,
     const EJitFreeDimAssumptions &Assumed,
-    const StringMap<uint8_t> *LocalPeriods) {
+    const StringMap<uint8_t> *LocalPeriods, FoldSource *Source,
+    EJitFreeDimAssumptions *EffAssumed) {
   if (!LI->isSimple() || !LI->getType()->isIntegerTy() ||
       LI->getType()->getIntegerBitWidth() > 64)
     return nullptr;
@@ -2431,12 +2471,19 @@ Constant *tryReplacePhiWitness(
           Selected.selectInputs[SI] =
               TrueArm ? SI->getTrueValue() : SI->getFalseValue();
     }
+    FoldSource WitnessSource;
     Constant *C = tryReplacePeriodAbsoluteAddress(
-        LI, *LI->getFunction(), Globals, Fields, Registry, DL, Selected);
-    if (!C && GV && Global != Globals.end())
+        LI, *LI->getFunction(), Globals, Fields, Registry, DL, Selected,
+        /*Witness=*/nullptr, Source ? &WitnessSource : nullptr);
+    if (C && Source)
+      *Source = WitnessSource;
+    if (!C && GV && Global != Globals.end()) {
       C = tryReplaceLocalWitnessGEP(LI, LI->getPointerOperand(), GV,
                                     Global->second, Fields, Registry, DL,
                                     Selected, Cell);
+      if (C && Source)
+        *Source = {GV, 0};
+    }
     if (!C || (Common && Common != C)) {
       EJIT_DIAG_DEBUG("phi-witness missed fn=%s reason=%s",
                       LI->getFunction()->getName().str().c_str(),
@@ -2445,6 +2492,10 @@ Constant *tryReplacePhiWitness(
     }
     Common = C;
   }
+  // Every feasible edge agreed on Common, so the last witness's PHI binding
+  // is a valid evaluation context for the verifier's residue enumeration.
+  if (EffAssumed)
+    *EffAssumed = Selected;
   EJIT_DIAG_DEBUG("phi-witness folded fn=%s witnesses=%u",
                   LI->getFunction()->getName().str().c_str(), Witnesses);
   return Common;
@@ -2465,6 +2516,324 @@ Constant *tryReplacePhiWitness(
 ///                     address lies outside the object (see
 ///                     tryReplaceDirectGEP)
 ///   unsupported-type  — createConstantFromMemory cannot build the load type
+
+#ifdef EJIT_ASAN
+namespace {
+// Widest remainder domain a watch may enumerate; the per-residue sticky
+// record arrays in EJitAsanWatch are sized to this.
+constexpr unsigned MaxAsanResidues = EJitAsanWatch::MaxResidues;
+
+// A single free dim may appear repeatedly, but only behind the same urem.
+// Do not extrapolate the zero witness into a runtime-dependent raw index.
+struct VerifyDomain {
+  const Value *slot = nullptr;
+  unsigned modulus = 1;
+  uint8_t arg = 0xFF; // driving free-dim parameter index; 0xFF = constant
+  SmallPtrSet<const Value *, 32> visited;
+
+  bool collect(const Value *V, const EJitFreeDimAssumptions &Assumed,
+               unsigned Depth = 0, bool AllowArgs = false) {
+    if (isa<Constant>(V))
+      return true;
+    if (Depth > kMaxAssumedEvalDepth || visited.size() >= 64)
+      return false;
+    if (!visited.insert(V).second)
+      return true;
+    // A PHI bound in Assumed.phiInputs stands for its bound incoming value
+    // under the witness the fold proved — the same binding evalWithAssumed
+    // resolves when evaluating trial addresses. Recurse on the binding so a
+    // phi-witness fold keeps its residue domain; an unbound PHI stays
+    // non-enumerable, like a Load or Call below.
+    if (const auto *PN = dyn_cast<PHINode>(V)) {
+      auto It = Assumed.phiInputs.find(PN);
+      return It != Assumed.phiInputs.end() &&
+             collect(It->second, Assumed, Depth + 1, AllowArgs);
+    }
+    auto *Op = dyn_cast<Operator>(V);
+    if (!Op) {
+      // Bound-pointer capture only: a bare Argument outside Assumed.values is
+      // a bound-argument leaf whose runtime value is fixed for this
+      // specialization — nothing to enumerate, so the domain stays valid.
+      return AllowArgs && isa<Argument>(V);
+    }
+    if (Assumed.values.contains(V) || isa<LoadInst, CallBase>(V))
+      return false;
+    if (Op->getOpcode() == Instruction::URem &&
+        Assumed.values.contains(Op->getOperand(0))) {
+      auto *Mod = dyn_cast<ConstantInt>(Op->getOperand(1));
+      if (!Mod || Mod->getValue().getLimitedValue() < 2 ||
+          Mod->getValue().getLimitedValue() > MaxAsanResidues)
+        return false;
+      unsigned M = Mod->getZExtValue();
+      if (slot && (slot != Op->getOperand(0) || modulus != M))
+        return false;
+      slot = Op->getOperand(0);
+      modulus = M;
+      // Report which function parameter drives the index: the free-dim value
+      // is either the argument itself or a local marker wrapping it.
+      auto *A = dyn_cast<Argument>(slot);
+      if (!A)
+        if (auto *Call = dyn_cast<CallInst>(slot))
+          if (Call->arg_size() == 1)
+            A = dyn_cast<Argument>(Call->getArgOperand(0));
+      arg = A ? static_cast<uint8_t>(A->getArgNo()) : 0xFF;
+      return true;
+    }
+    for (const Use &U : Op->operands())
+      // Propagate AllowArgs: a bound-pointer capture walks GEP chains down
+      // to the bound ARGUMENT leaf, which is only accepted as a fixed leaf
+      // under AllowArgs — dropping it here rejected every nonzero-offset
+      // bound fold's domain as unsupported.
+      if (!collect(U.get(), Assumed, Depth + 1, AllowArgs))
+        return false;
+    return true;
+  }
+};
+
+std::optional<uint64_t> verifyBits(Constant *C) {
+  if (auto *Int = dyn_cast<ConstantInt>(C))
+    return Int->getBitWidth() <= 64 ? std::optional(Int->getZExtValue())
+                                    : std::nullopt;
+  if (isa<ConstantPointerNull>(C))
+    return 0;
+  if (auto *Expr = dyn_cast<ConstantExpr>(C))
+    if (Expr->getOpcode() == Instruction::IntToPtr)
+      return verifyBits(Expr->getOperand(0));
+  return std::nullopt;
+}
+} // namespace
+
+void captureAsan(EJitAsanCapture &Capture, LoadInst &LI,
+                 Constant *Frozen, FoldSource Source, bool Absolute,
+                 const GVPeriodMap &Periods, PeriodArrayRegistry &Reg,
+                 const DataLayout &DL,
+                 const EJitFreeDimAssumptions &Assumed) {
+  auto It = Periods.find(Source.global);
+
+  auto Uncovered = [&](const char *Reason) {
+    ++Capture.uncovered;
+    EJIT_DIAG_VERBOSE("[EJIT-ASAN] uncovered fn=%s reason=%s",
+                      LI.getFunction()->getName().str().c_str(), Reason);
+  };
+  if (It == Periods.end())
+    return Uncovered("no-shared-period-source");
+  if (Capture.watches.size() >= EJitAsanCapture::MaxWatches) {
+    ++Capture.dropped;
+    return;
+  }
+  auto Expected = verifyBits(Frozen);
+  auto *Ty = LI.getType();
+  unsigned Width = Ty->isIntegerTy() ? Ty->getIntegerBitWidth() :
+                   Ty->isPointerTy() ? DL.getPointerTypeSizeInBits(Ty) : 0;
+  if (!Expected || LI.isAtomic() || LI.isVolatile() ||
+      (Width != 1 && Width != 8 && Width != 16 && Width != 32 && Width != 64))
+    return Uncovered("unsupported-load-type");
+  const unsigned Size = (Width + 7) / 8;
+  const auto *GV = Source.global;
+  if (GV->isThreadLocal() || LI.getPointerAddressSpace() != 0)
+    return Uncovered("non-shared-address-space");
+  const auto &Info = It->second;
+  uintptr_t Base = 0;
+  uint64_t Extent = 0;
+  EJitAsanWatch Watch;
+  Watch.function = LI.getFunction()->getName().take_front(128).str();
+  Watch.object = GV->getName().take_front(128).str();
+  Watch.period = It->second.periodName;
+  Watch.width = Width;
+  Watch.littleEndian = DL.isLittleEndian();
+  Watch.expected = *Expected;
+
+  if (GV->getValueType()->isPointerTy()) {
+    uintptr_t Slot = reinterpret_cast<uintptr_t>(resolveBase(GV, Info, Reg));
+    if (!Slot || Slot % alignof(uintptr_t))
+      return Uncovered("invalid-pointer-slot");
+    if (!Absolute && LI.getPointerOperand()->stripPointerCasts() == GV &&
+        Size == sizeof(uintptr_t)) {
+      Watch.rootValue = true;
+      // The compared member is the pointer slot itself.
+      Watch.objectBase = Slot;
+      Watch.addresses.push_back(Slot);
+      Capture.watches.push_back(std::move(Watch));
+      return;
+    }
+    // A shared pointer slot alone gives neither object bounds nor lifetime.
+    // Read the pointee only if the existing registration pins an extent.
+    const auto *Bounds = Reg.getPointerPeriodBounds(GV->getName().str());
+    if (!Absolute || !Source.pointee || !Bounds ||
+        reinterpret_cast<uintptr_t>(Bounds->base) != Source.pointee)
+      return Uncovered("unknown-or-stale-pointee-extent");
+    Watch.rootSlot = Slot;
+    Watch.expectedRoot = Source.pointee;
+    Base = Source.pointee;
+    Extent = Bounds->size;
+  } else {
+    auto Object = getRegisteredNonPointerObject(GV, Info, Reg, DL);
+    if (!Object || resolveBase(GV, Info, Reg) != Object->base)
+      return Uncovered("unconfirmed-object-extent");
+    Base = reinterpret_cast<uintptr_t>(Object->base);
+    Extent = Object->size;
+  }
+
+  VerifyDomain Domain;
+  const auto *Ptr = LI.getPointerOperand();
+  if (!Domain.collect(Ptr, Assumed))
+    return Uncovered("unsupported-index-domain");
+  Watch.freeArg = Domain.arg;
+  // The report row's offset is relative to this base: the registered
+  // object/array base for value folds, the pointee base for fields behind a
+  // shared pointer (changed-root rows re-pin to the slot at print time).
+  Watch.objectBase = Base;
+  auto Trial = Assumed;
+  for (unsigned R = 0; R < Domain.modulus; ++R) {
+    if (Domain.slot)
+      Trial.values[Domain.slot] = R;
+    uintptr_t Address;
+    if (Absolute) {
+      auto Target = getAbsoluteTarget(Ptr, DL, Trial);
+      if (!Target)
+        return Uncovered("invalid-residue-address");
+      Address = static_cast<uintptr_t>(Target->getZExtValue());
+    } else {
+      auto Offset = accumulateFullOffset(DL, Ptr, Trial);
+      if (!Offset || *Offset > std::numeric_limits<uintptr_t>::max() - Base)
+        return Uncovered("invalid-residue-offset");
+      Address = Base + *Offset;
+    }
+    uint64_t Relative;
+    if (Address % Size ||
+        !absoluteRangeContains(Base, Extent, Address, Size, Relative))
+      return Uncovered("residue-out-of-bounds-or-unaligned");
+    Watch.addresses.push_back(Address);
+  }
+  Capture.watches.push_back(std::move(Watch));
+}
+
+// Bound-pointer capture (slice-2 extension): a fold of a borrowed
+// bound-pointer pointee. Product discipline: a bound pointee is heap memory
+// whose lifetime spans the active specialization version (a stack address
+// would be reused after return and produce false mismatches). The report row
+// pins the member with object=bound@<rawPtr> offset=<bytes> and kind=bound;
+// a runtime-borrowed buffer has no source symbol to name.
+void captureBoundAsan(EJitAsanCapture &Capture, LoadInst &LI,
+                      Constant *Frozen, const uint8_t *Data,
+                      uint32_t DataSize, StringRef PeriodName,
+                      const AssumedArgMap &BoundArguments,
+                      const DataLayout &DL,
+                      const EJitFreeDimAssumptions &Assumed) {
+  auto Uncovered = [&](const char *Reason) {
+    ++Capture.uncovered;
+    EJIT_DIAG_VERBOSE("[EJIT-ASAN] uncovered fn=%s reason=%s",
+                      LI.getFunction()->getName().str().c_str(), Reason);
+  };
+  if (Capture.watches.size() >= EJitAsanCapture::MaxWatches) {
+    ++Capture.dropped;
+    return;
+  }
+  auto Expected = verifyBits(Frozen);
+  auto *Ty = LI.getType();
+  unsigned Width = Ty->isIntegerTy() ? Ty->getIntegerBitWidth() :
+                   Ty->isPointerTy() ? DL.getPointerTypeSizeInBits(Ty) : 0;
+  if (!Expected || LI.isAtomic() || LI.isVolatile() ||
+      (Width != 1 && Width != 8 && Width != 16 && Width != 32 && Width != 64))
+    return Uncovered("unsupported-load-type");
+  const unsigned Size = (Width + 7) / 8;
+  EJitAsanWatch Watch;
+  Watch.function = LI.getFunction()->getName().take_front(128).str();
+  Watch.object = "bound";
+  Watch.period = PeriodName.empty() ? StringRef("bound") : PeriodName;
+  Watch.objectBase = reinterpret_cast<uintptr_t>(Data);
+  Watch.bound = true;
+  Watch.width = Width;
+  Watch.littleEndian = DL.isLittleEndian();
+  Watch.expected = *Expected;
+
+  VerifyDomain Domain;
+  const auto *Ptr = LI.getPointerOperand();
+  if (!Domain.collect(Ptr, Assumed, /*Depth=*/0, /*AllowArgs=*/true))
+    return Uncovered("unsupported-index-domain");
+  Watch.freeArg = Domain.arg;
+  auto Trial = Assumed;
+  const uintptr_t Base = reinterpret_cast<uintptr_t>(Data);
+  for (unsigned R = 0; R < Domain.modulus; ++R) {
+    if (Domain.slot)
+      Trial.values[Domain.slot] = R;
+    auto Offset = getBoundPointerOffset(Ptr, BoundArguments, DL, Trial);
+    if (!Offset || *Offset > DataSize)
+      return Uncovered("invalid-residue-offset");
+    const uintptr_t Address = Base + *Offset;
+    uint64_t Relative;
+    if (Address % Size ||
+        !absoluteRangeContains(Base, DataSize, Address, Size, Relative))
+      return Uncovered("residue-out-of-bounds-or-unaligned");
+    Watch.addresses.push_back(Address);
+    // Entry-stub record for constant-offset bound folds (modulus == 1):
+    // the specialized entry can re-load this field through the CURRENT
+    // bound argument — the only place the actual family member is
+    // observable. Recorded regardless of the runtime mode; the pipeline-end
+    // emitter decides whether to emit the stub. Residue-driven folds
+    // (modulus > 1) stay worker-probe-only: the stub would have to
+    // recompute the free-dim index per call.
+    if (Domain.modulus == 1 && R == 0) {
+      if (const auto *RootArg = findRootArgument(Ptr)) {
+        EJitAsanEntryFold &EF = Capture.entryFolds.emplace_back();
+        EF.function = Watch.function;
+        EF.period = Watch.period;
+        EF.argNo = static_cast<uint32_t>(RootArg->getArgNo());
+        EF.byteOffset = static_cast<uint64_t>(*Offset);
+        EF.expected = *Expected;
+        EF.width = static_cast<uint8_t>(Width);
+        EF.align = static_cast<uint8_t>(LI.getAlign().value());
+        EF.siteId = kEJitAsanNoSite;
+      }
+    }
+  }
+  Capture.watches.push_back(std::move(Watch));
+}
+
+// Bit width of the plain scalar at ByteOffset inside an element type, or 0
+// when the annotation does not name a scalar (mid-member offset, non-scalar
+// member, vector, over-wide integer).
+static unsigned annotatedFieldWidth(Type *Ty, uint64_t ByteOffset,
+                                    const DataLayout &DL) {
+  while (auto *Array = dyn_cast<ArrayType>(Ty)) {
+    TypeSize Stride = DL.getTypeAllocSize(Array->getElementType());
+    if (Stride.isScalable() ||
+        ByteOffset >= Stride.getFixedValue() * Array->getNumElements())
+      return 0;
+    ByteOffset %= Stride.getFixedValue();
+    Ty = Array->getElementType();
+  }
+  if (auto *Struct = dyn_cast<StructType>(Ty)) {
+    if (Struct->isOpaque())
+      return 0;
+    const StructLayout *Layout = DL.getStructLayout(Struct);
+    if (ByteOffset >= Layout->getSizeInBytes())
+      return 0;
+    unsigned Idx = Layout->getElementContainingOffset(ByteOffset);
+    Type *Member = Struct->getElementType(Idx);
+    // Descend with the within-member offset: an annotated field inside an
+    // array or nested-struct member still names a scalar; a mid-scalar
+    // offset (bitfield, packed) does not.
+    if (isa<ArrayType>(Member) || isa<StructType>(Member))
+      return annotatedFieldWidth(
+          Member, ByteOffset - Layout->getElementOffset(Idx), DL);
+    if (Layout->getElementOffset(Idx) != ByteOffset)
+      return 0;
+    return annotatedFieldWidth(Member, 0, DL);
+  }
+  if (auto *Int = dyn_cast<IntegerType>(Ty))
+    return Int->getBitWidth();
+  if (Ty->isPointerTy())
+    return DL.getPointerTypeSizeInBits(Ty);
+  if (Ty->isFloatTy())
+    return 32;
+  if (Ty->isDoubleTy())
+    return 64;
+  return 0;
+}
+
+#endif
+
 void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
                               PeriodArrayRegistry &reg, const DataLayout &DL,
                               const EJitFreeDimAssumptions &Assumed) {
@@ -2552,6 +2921,223 @@ Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
 }
 
 } // namespace llvm::ejit::fieldfold
+
+#ifdef EJIT_ASAN
+void llvm::ejit::EJitStructFieldPass::captureDriftSites(
+    const Module &M, EJitAsanCapture &Capture) const {
+  assert(mapsBuilt_ && "initFromModule() must precede the drift walk");
+  const DataLayout &DL = M.getDataLayout();
+  auto Uncovered = [&](const char *Reason, const Instruction &I) {
+    ++Capture.driftUncovered;
+    EJIT_DIAG_VERBOSE("[EJIT-ASAN] drift uncovered fn=%s reason=%s",
+                      I.getFunction()->getName().str().c_str(), Reason);
+  };
+
+  // Surviving annotated loads: the ones the fold patterns left in the final
+  // module. The walk runs BEFORE stub emission because the stub's own check
+  // loads match the metadata-free bound-field fallback.
+  for (const Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (const BasicBlock &BB : F) {
+      for (const Instruction &I : BB) {
+        auto *LI = dyn_cast<LoadInst>(&I);
+        if (!LI)
+          continue;
+        const Value *Ptr = LI->getPointerOperand();
+        const bool Marked = LI->hasMetadata(MD_EJIT_PERIOD_CONST);
+        const GlobalVariable *FieldGV = nullptr;
+        uint64_t FieldOff = 0;
+        const bool Recognized =
+            recognizesAnnotatedField(Ptr, LI->getType(),
+                                     periodConstFieldMap_, DL,
+                                     freeDimAssumptions_, FieldGV, FieldOff);
+        const Argument *RootArg = findRootArgument(Ptr);
+        const BoundPointerState *State = nullptr;
+        if (RootArg)
+          for (const auto &S : boundStates_)
+            if (S.view.argIndex == RootArg->getArgNo()) {
+              State = &S;
+              break;
+            }
+        // Atomic reads of annotated fields reach the final module unmarked
+        // (atomics bypass the load decoration): recognize them through the
+        // bound metadata's field ranges, as the substitution fallback does.
+        bool BoundAnnotated = false;
+        if (!Marked && !Recognized && !LI->isVolatile() && State) {
+          auto Off = getBoundPointerOffset(Ptr, State->boundArguments, DL,
+                                           freeDimAssumptions_);
+          TypeSize AccessSize = DL.getTypeStoreSize(LI->getType());
+          if (Off && !AccessSize.isScalable())
+            for (const auto &[Begin, Size] : State->periodConstFields)
+              if (*Off >= Begin && *Off - Begin <= Size &&
+                  AccessSize.getFixedValue() <= Size - (*Off - Begin)) {
+                BoundAnnotated = true;
+                break;
+              }
+        }
+        if (!Marked && !Recognized && !BoundAnnotated)
+          continue;
+        if (LI->isVolatile()) {
+          Uncovered("volatile-annotated", I);
+          continue;
+        }
+        if (State) {
+          // Bound-anchored survivor: a drift site with the compile-time
+          // value as its baseline.
+          auto *Ty = LI->getType();
+          unsigned Width =
+              Ty->isIntegerTy()
+                  ? Ty->getIntegerBitWidth()
+                  : Ty->isPointerTy() ? DL.getPointerTypeSizeInBits(Ty) : 0;
+          if (Width != 1 && Width != 8 && Width != 16 && Width != 32 &&
+              Width != 64) {
+            Uncovered("unsupported-load-type", I);
+            continue;
+          }
+          VerifyDomain Domain;
+          if (!Domain.collect(Ptr, freeDimAssumptions_, /*Depth=*/0,
+                              /*AllowArgs=*/true)) {
+            Uncovered("unsupported-index-domain", I);
+            continue;
+          }
+          if (Domain.modulus > 1) {
+            // A free-dim index in the address: the stub would have to
+            // recompute it per call; the full-scope watch covers the field.
+            Uncovered("residue-driven-unfolded-bound", I);
+            continue;
+          }
+          auto Offset = getBoundPointerOffset(Ptr, State->boundArguments, DL,
+                                              freeDimAssumptions_);
+          TypeSize AccessSize = DL.getTypeStoreSize(Ty);
+          if (!Offset || AccessSize.isScalable() ||
+              *Offset + AccessSize.getFixedValue() > State->view.size) {
+            Uncovered("invalid-bound-offset", I);
+            continue;
+          }
+          auto *Observed =
+              createConstantFromMemory(State->view.rawPtr + *Offset, Ty, DL);
+          if (!Observed) {
+            Uncovered("baseline-undecodable", I);
+            continue;
+          }
+          auto Bits = verifyBits(Observed);
+          if (!Bits) {
+            Uncovered("baseline-undecodable", I);
+            continue;
+          }
+          EJitAsanEntryFold &EF = Capture.entryFolds.emplace_back();
+          EF.function = F.getName().take_front(128).str();
+          EF.period =
+              State->periodName.empty() ? std::string("bound") : State->periodName;
+          EF.argNo = static_cast<uint32_t>(RootArg->getArgNo());
+          EF.byteOffset = *Offset;
+          EF.expected = *Bits;
+          EF.width = static_cast<uint8_t>(Width);
+          EF.align = static_cast<uint8_t>(LI->getAlign().value());
+          EF.folded = false;
+          EF.atomic = LI->isAtomic();
+          EF.siteId = kEJitAsanNoSite;
+          continue;
+        }
+        // Global-anchored survivors: only bound arguments are observable at
+        // an entry; their fields belong to the full-scope watch below.
+        // Replacement-failure taxonomy, plus offset-not-in-field-metadata.
+        if (LI->isAtomic()) {
+          Uncovered("atomic", I);
+          continue;
+        }
+        const GlobalVariable *GV = findRootGV(Ptr);
+        if (!GV) {
+          Uncovered("no-root-gv", I);
+          continue;
+        }
+        auto It = gvPeriodMap_.find(GV);
+        if (It == gvPeriodMap_.end()) {
+          Uncovered("gv-not-in-map", I);
+          continue;
+        }
+        if (!resolveBase(GV, It->second, registry_)) {
+          Uncovered("base-unresolved", I);
+          continue;
+        }
+        bool UsedAssumption = false;
+        auto Off = accumulateFullOffset(DL, Ptr, freeDimAssumptions_,
+                                        &UsedAssumption);
+        if (!Off) {
+          Uncovered("non-const-offset", I);
+          continue;
+        }
+        if (UsedAssumption && !offsetFitsInObject(GV, *Off, LI->getType(), DL)) {
+          Uncovered("witness-out-of-bounds", I);
+          continue;
+        }
+        if (!Recognized) {
+          Uncovered("offset-not-in-field-metadata", I);
+          continue;
+        }
+        Uncovered("unsupported-type", I);
+      }
+    }
+  }
+
+  // Full-scope enumeration: every annotated field of every registered
+  // object, GV metadata driven — independent of any load, fold, or version.
+  for (const auto &Kv : periodConstFieldMap_) {
+    const GlobalVariable *GV = Kv.first;
+    auto It = gvPeriodMap_.find(GV);
+    if (It == gvPeriodMap_.end())
+      continue;
+    Type *Element = GV->getValueType();
+    uint64_t Instances = 1;
+    if (auto *Array = dyn_cast<ArrayType>(Element)) {
+      Instances = Array->getNumElements();
+      Element = Array->getElementType();
+    }
+    if (It->second.isArray && It->second.arraySize != Instances) {
+      EJIT_DIAG_VERBOSE("[EJIT-ASAN] drift field enumeration skipped "
+                        "gv=%s instance-count-mismatch registered=%llu "
+                        "ir=%llu",
+                        GV->getName().str().c_str(),
+                        (unsigned long long)It->second.arraySize,
+                        (unsigned long long)Instances);
+      continue;
+    }
+    void *Base = resolveBase(GV, It->second, registry_);
+    if (!Base) {
+      EJIT_DIAG_VERBOSE("[EJIT-ASAN] drift field enumeration skipped "
+                        "gv=%s reason=base-unresolved",
+                        GV->getName().str().c_str());
+      continue;
+    }
+    TypeSize StrideSz = DL.getTypeAllocSize(Element);
+    if (StrideSz.isScalable() || !StrideSz.getFixedValue())
+      continue;
+    const uint64_t Stride = StrideSz.getFixedValue();
+    for (uint64_t FieldOff : Kv.second) {
+      unsigned Width = annotatedFieldWidth(Element, FieldOff, DL);
+      if (Width != 1 && Width != 8 && Width != 16 && Width != 32 &&
+          Width != 64) {
+        EJIT_DIAG_VERBOSE("[EJIT-ASAN] drift field skipped gv=%s offset=%llu "
+                          "reason=unsupported-field-width",
+                          GV->getName().str().c_str(),
+                          (unsigned long long)FieldOff);
+        continue;
+      }
+      EJitAsanAnnotatedField AF;
+      AF.object = GV->getName().str();
+      AF.period = It->second.periodName;
+      AF.offset = FieldOff;
+      AF.instanceCount = static_cast<uint32_t>(Instances);
+      AF.width = static_cast<uint8_t>(Width);
+      AF.littleEndian = DL.isLittleEndian();
+      AF.base = reinterpret_cast<uintptr_t>(Base);
+      AF.stride = Stride;
+      Capture.annotatedFields.push_back(std::move(AF));
+    }
+  }
+}
+#endif
 
 void EJitFieldFoldSupport::tagFrozenSites(Module &M) {
   // Number input loads BEFORE specialization. Never match by the order in
@@ -2851,6 +3437,7 @@ void EJitFieldFoldSupport::initBoundArgumentPropagation(Module &M) {
               {Offset->getZExtValue(), Size->getZExtValue()});
       }
     }
+    State.periodName = BoundPeriodName;
 
     if (!BoundPeriodName.empty()) {
       bool Changed;

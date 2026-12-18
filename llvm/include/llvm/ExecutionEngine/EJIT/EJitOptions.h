@@ -65,6 +65,15 @@ struct Config {
 #else
   bool enableProfileAudit = false;
 #endif
+  /// EJIT-ASAN use gate (EJIT_ASAN_CHECK.md). The build knob compiles the
+  /// feature in; ejit_init_asan() turns it on for the boot — the worker
+  /// probe, the full-scope drift scan, and the entry stubs together. Plain
+  /// ejit_init() leaves it compiled-in but inert, and the mode claims
+  /// priority over online-PGO/audit stages (no tier versions compile). A
+  /// build without the feature never sets it (ejit_init_asan returns
+  /// EJIT_ERR_DISABLED). The mode is read at compile time only; emitted
+  /// stubs stay for the boot.
+  bool enableAsan = false;
 };
 
 /// The worker compiles for every attached peer. Distinguish baseline,
@@ -80,8 +89,10 @@ inline uint64_t sharedCompilePolicyFingerprint(uint64_t Functions,
   constexpr uint64_t AuditOnlyTag = 0x50474F5F41554454ULL;
   const uint64_t Profile = Cfg.enablePgo ? OnlinePgoTag
                                          : (Cfg.enableProfileAudit ? AuditOnlyTag : 0);
+  constexpr uint64_t AsanTag = 0x4153414E5F44454DULL; // "ASAN_DEM"
   return Legacy ^ Profile ^ (Preserved ? PreservedTag : 0) ^
-         (Cfg.enableRepresentativeSharing ? 0x5245505F53484152ULL : 0);
+         (Cfg.enableRepresentativeSharing ? 0x5245505F53484152ULL : 0) ^
+         (Cfg.enableAsan ? AsanTag : 0);
 }
 
 } // namespace ejit

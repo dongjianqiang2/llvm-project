@@ -1445,6 +1445,35 @@ TEST_F(SharedTaskPoolTest, PgoBoundPointerIsReadOnlyDuringCompile) {
   EXPECT_EQ(Observer.lastRawPtr, nullptr);
 }
 
+#ifdef EJIT_ASAN
+TEST_F(SharedTaskPoolTest, AsanModeBaselinesSkipBatchStaging) {
+  EJitSharedTaskPool owner;
+  BatchPublishCtx Batch;
+  PublishObserver Observer;
+  EJitCoreId::setCurrentForTest(0);
+  owner.bind(state_.get());
+  owner.setCompiler(&mockBatchCompile, &Batch);
+  owner.setPublishCallback(&PublishObserver::notify, &Observer);
+  owner.setCodeBatchCallbacks(&mockBatchReady, &mockBatchFlush, &Batch);
+  owner.setAsanCallbacks(&mockBatchCompile, nullptr, &Batch);
+  owner.setMode(EJitCompileMode::Async);
+  ASSERT_EQ(owner.init(), EJitSharedTaskPool::InitResult::BecameOwner);
+
+  ASSERT_EQ(owner.compileOrGet(2, nullptr, 0, nullptr).status,
+            EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(owner.pollOne());
+  // ASAN mode compiles every request as a plain Baseline with no explicit
+  // publication to flush the batch on, so the request must compile (and
+  // publish) immediately instead of staging.
+  ASSERT_EQ(Batch.compileOrder.size(), 1u);
+  ASSERT_EQ(owner.pendingPublishCount(), 0u);
+  auto hit = owner.compileOrGet(2, nullptr, 0, nullptr);
+  ASSERT_EQ(hit.status, EJitCompileOrGetStatus::CacheHit);
+  if (hit.hasReadToken)
+    owner.releaseRead(hit.bucketIndex);
+}
+#endif
+
 //===----------------------------------------------------------------------===//
 // 6/ Cross-core dedup: same key submitted by two cores compiles once.
 //===----------------------------------------------------------------------===//
@@ -3117,6 +3146,41 @@ TEST_F(SharedTaskPoolTest, PreservedOwnerRejectsOrdinaryPeer) {
 TEST_F(SharedTaskPoolTest, OrdinaryOwnerRejectsPreservedPeer) {
   checkCompilePolicyAttach(false, true,
                            EJitSharedTaskPool::InitResult::FingerprintMismatch);
+}
+
+TEST_F(SharedTaskPoolTest, PeerInitCannotMixAsanCompilePolicy) {
+  // The compile-policy fingerprint must encode enableAsan: a mixed boot
+  // (plain-owner + ASAN peer, or the reverse) would otherwise attach and
+  // the single worker compiles per the OWNER's mode — the ASAN peer silently
+  // loses every check. Same-core init exclusivity cannot see this.
+  using Result = EJitSharedTaskPool::InitResult;
+  Config Plain, Asan;
+  Asan.enableAsan = true;
+  const auto Fingerprint = [](const Config &C) {
+    return sharedCompilePolicyFingerprint(12, 34, C);
+  };
+  ASSERT_NE(Fingerprint(Plain), Fingerprint(Asan));
+  auto Boot = [&](const Config &Owner, const Config &Peer) {
+    EJitCoreId::setCurrentForTest(0);
+    EJitSharedTaskPool O;
+    O.bind(state_.get());
+    O.setCompiler(&mockCompile, nullptr);
+    O.setMode(EJitCompileMode::Async);
+    O.setRegistrationFingerprint(Fingerprint(Owner));
+    EXPECT_EQ(O.init(), Result::BecameOwner);
+    EJitCoreId::setCurrentForTest(1);
+    EJitSharedTaskPool P;
+    P.bind(state_.get());
+    P.setCompiler(&mockCompile, nullptr);
+    P.setMode(EJitCompileMode::Async);
+    P.setRegistrationFingerprint(Fingerprint(Peer));
+    const Result R = P.init();
+    O.ownerShutdown();
+    return R;
+  };
+  EXPECT_EQ(Boot(Plain, Asan), Result::FingerprintMismatch);
+  EXPECT_EQ(Boot(Asan, Plain), Result::FingerprintMismatch);
+  EXPECT_EQ(Boot(Asan, Asan), Result::AttachedReady);
 }
 
 TEST_F(SharedTaskPoolTest, PeerInitCannotChangeOwnerProfilePolicy) {

@@ -13,6 +13,9 @@
 #include "llvm/ExecutionEngine/EJIT/EJitRegistryEntry.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
 #include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPool.h"
+#ifdef EJIT_ASAN
+#include "EJitAsanState.h"
+#endif
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
 #include "llvm/ExecutionEngine/EJIT/EJitVpCollector.h"
 #endif
@@ -306,12 +309,25 @@ EJit::EJit(const Config &config) : config_(config) {
       reinterpret_cast<void *>(&ejit_vp_record_scalar_session));
 #endif
 
+#ifdef EJIT_ASAN
+  // EJIT-ASAN entry-instrumentation hooks: the emitted entry stubs inside
+  // specialized code call these from whichever core executes the function
+  // (same-image same-VA precondition as the value-profiling hooks above).
+  compileDriver_->registerSymbol(
+      "__ejit_asan_gate", reinterpret_cast<void *>(&__ejit_asan_gate));
+  compileDriver_->registerSymbol(
+      "__ejit_asan_mismatch",
+      reinterpret_cast<void *>(&__ejit_asan_mismatch));
+#endif
+
   // Freeze registration before starting the shared worker. Off neither attaches
   // to the shared state nor constructs an ORC engine.
   if (!initFailed_) {
     regPhase_ = RegistrationPhase::Frozen;
     if (config_.compileMode == CompileMode::Async) {
-      if (config_.enablePgo || config_.enableProfileAudit)
+      // ASAN mode has priority: it never arms the PGO/audit tier flow.
+      if ((config_.enablePgo || config_.enableProfileAudit) &&
+          !config_.enableAsan)
         compileDriver_->sharedTaskPool()->setPgoEnabled(
             true, kEJitRepresentativeDispatchQuota,
             EJIT_SRE_PGO_MAX_CONCURRENT_PROFILES,

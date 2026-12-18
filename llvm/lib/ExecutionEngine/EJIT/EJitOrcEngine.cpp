@@ -5,6 +5,9 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Config/Targets.h"
+#ifdef EJIT_ASAN
+#include "EJitAsanState.h"
+#endif
 #include "llvm/ExecutionEngine/EJIT/EJitAtomic.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/ExecutionEngine/EJIT/EJitLibcallStubs.h"
@@ -1676,6 +1679,26 @@ Error EJitOrcEngine::loadNormalizedModule(orc::ThreadSafeModule Module,
   for (const LibcallSymbol &LCS : getLibcallSymbols())
     globalSymbols[P->J->mangleAndIntern(LCS.name)] = orc::ExecutorSymbolDef(
         orc::ExecutorAddr::fromPtr(LCS.addr), JITSymbolFlags::Exported);
+#ifdef EJIT_ASAN
+  // Same class as the libcalls above: the entry stub is emitted by the
+  // optimization pipeline after this load-time scan, so none of its
+  // references appear as IR declarations here. Freestanding targets have no
+  // process-symbol fallback, so the engine carries them itself: the two
+  // hooks, and (freestanding) the per-core scheduling cell the stub reads
+  // with one constant load.
+  for (auto [HookName, HookAddr] :
+       {std::pair{"__ejit_asan_gate",
+                  reinterpret_cast<void *>(&__ejit_asan_gate)},
+        std::pair{"__ejit_asan_mismatch",
+                  reinterpret_cast<void *>(&__ejit_asan_mismatch)},
+#ifdef EJIT_FREESTANDING
+        std::pair{"__ejit_asan_cell",
+                  reinterpret_cast<void *>(&__ejit_asan_cell)}
+#endif
+       })
+    globalSymbols[P->J->mangleAndIntern(HookName)] = orc::ExecutorSymbolDef(
+        orc::ExecutorAddr::fromPtr(HookAddr), JITSymbolFlags::Exported);
+#endif
 
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
   // Gen introduces these declarations after loadBitcodeModule's symbol scan.
