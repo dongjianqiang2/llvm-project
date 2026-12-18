@@ -80,8 +80,8 @@ typedef struct {
   uint64_t queueFull;                   // 队列满被拒的入队
   uint64_t compileFailed;               // 失败 / 取消 / 丢弃的编译
   uint64_t publishFailed;               // 无法进入 cache 的结果
-  uint64_t instanceDisabled;            // 实例禁用快速路径命中
-  uint64_t instanceDisabledPreActivate; // 首次激活前命中的子集（init->activate 窗口）
+  uint64_t instanceDisabled;            // ABI 保留，恒为 0
+  uint64_t instanceDisabledPreActivate; // ABI 保留，恒为 0
   uint32_t readyEntries;                // 存活 ready cache 条目
   uint32_t pendingEntries;              // 存活 in-flight 去重槽
   uint32_t queueApproxSize;             // 近似异步队列深度
@@ -107,11 +107,12 @@ unsigned      ejit_taskpool_pending_count(void); // 在途数量
 | `queueFull` | 请求因异步队列无空位而未入队；非零即说明出现过瞬时或持续拥塞。 |
 | `compileFailed` | 编译失败，以及编译期间版本 / generation 变化而被取消或丢弃的结果总数。 |
 | `publishFailed` | 编译已经产出，但无法写入 taskpool cache；与 `compileFailed` 分开看可区分“没编出来”和“编出后没发布”。 |
-| `instanceDisabled` | 请求命中了未激活实例的快速返回路径；`instanceDisabledPreActivate` 是其中发生在首次 activate 前的子集。 |
 | `readyEntries` | 当前可命中的已发布特化数，不是累计编译数。 |
 | `pendingEntries` / `queueApproxSize` | 前者是正在去重跟踪的编译身份数，后者是队列近似深度；两者长期不回落通常表示 worker 阻塞或处理能力不足。 |
 
-`ejit_taskpool_print_stats()` 除上述 C 结构体外，还会直接打印 shared taskpool 快照：
+未激活或已停用的实例仍回退 AOT。为避免业务核争用共享计数器，该路径不再计数，`ejit_taskpool_print_stats()` 不再打印禁用总数及首次激活前后的分项。
+
+`ejit_taskpool_print_stats()` 还会直接打印 shared taskpool 快照：
 
 | 输出字段 | 含义 |
 |----------|------|

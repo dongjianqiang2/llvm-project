@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJit.h"
+#include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
 #include "llvm/ExecutionEngine/EJIT/EJitCommon.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/ExecutionEngine/EJIT/EJitFuncRegistry.h"
@@ -16,6 +17,7 @@
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOptions.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
+#include "llvm/ExecutionEngine/EJIT/EJitProfileMerge.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRegistrationStore.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
@@ -39,6 +41,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Testing/Support/SupportHelpers.h"
+#include "llvm/TargetParser/Host.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "gtest/gtest.h"
 #include <algorithm>
@@ -182,6 +185,206 @@ TEST(EJitDump, SkipsTemporaryPgoTier1Capture) {
 }
 #endif
 
+#if defined(EJIT_DUMP_SUPPORT) && defined(EJIT_DIAG_ENABLE) && \
+    !defined(EJIT_FREESTANDING) && GTEST_HAS_STREAM_REDIRECTION
+namespace {
+class EJitDumpSelection : public testing::Test {
+protected:
+  int SavedLevel = 0;
+  EJitRuntimeState State;
+  std::unique_ptr<EJitOrcEngine> Engine;
+  uint64_t NextKey = 0xdef000;
+  std::string Profile;
+
+  void SetUp() override {
+    SavedLevel = gEJitDiagLevel;
+    gEJitDiagLevel = EJIT_LOG_LVL_INFO;
+    setDumpSharedState(nullptr);
+    setDumpFuncFilter("");
+    auto E = EJitOrcEngine::Create(Config(), State.getRegistry(), State);
+    ASSERT_TRUE(bool(E));
+    Engine = std::move(*E);
+  }
+  void TearDown() override {
+    setDumpSharedState(nullptr);
+    setDumpFuncFilter("");
+    gEJitDiagLevel = SavedLevel;
+  }
+  void compile(StringRef Name, CompileTier Tier = CompileTier::PGOUse,
+               unsigned Calls = 1) {
+    LLVMContext C;
+    Module M("dump_selection", C);
+    auto *F = Function::Create(FunctionType::get(Type::getInt32Ty(C), false),
+                               Function::ExternalLinkage, Name, M);
+    F->setMetadata(MD_EJIT_METADATA,
+        MDNode::get(C, {MDNode::get(C, MDString::get(C, TAG_EJIT_ENTRY))}));
+    IRBuilder<> B(BasicBlock::Create(C, "entry", F));
+    B.CreateRet(B.getInt32(42));
+    std::string BC;
+    raw_string_ostream OS(BC);
+    WriteBitcodeToFile(M, OS);
+    SpecializationContext X;
+    X.fnName = Name.str();
+    X.cacheKey = NextKey++;
+    X.tier = Tier;
+    X.profileData = Profile;
+    Engine->setActiveContext(&X);
+    auto LoadError = Engine->loadBitcodeModule(BC, X.cacheKey, X.fnName);
+    Engine->setActiveContext(nullptr);
+    ASSERT_FALSE(errorToBool(std::move(LoadError)));
+    // Materialization consumes the context synchronously during lookup.
+    Engine->setActiveContext(&X);
+    auto Address = Engine->lookup(X.cacheKey, X.fnName);
+    Engine->setActiveContext(nullptr);
+    ASSERT_TRUE(bool(Address));
+#ifdef EJIT_SRE_CODE_POOL
+    ASSERT_FALSE(errorToBool(Engine->flushPendingCode()));
+    ASSERT_TRUE(Engine->isCodeReady(*Address));
+#endif
+    for (unsigned I = 0; I != Calls; ++I)
+      EXPECT_EQ(reinterpret_cast<int (*)()>(*Address)(), 42);
+  }
+  std::string print(const char *Name, DumpFormat Format) {
+    testing::internal::CaptureStdout();
+    EXPECT_TRUE(printDumped(Name, Format));
+    return testing::internal::GetCapturedStdout();
+  }
+};
+
+#if !defined(EJIT_TRIM_LLVM_BACKEND) || defined(EJIT_DUMP_ASM)
+constexpr bool DumpHasAssembly = true;
+#else
+constexpr bool DumpHasAssembly = false;
+#endif
+} // namespace
+
+TEST_F(EJitDumpSelection, CaptureAndPrintFormats) {
+  const char *Names[] = {"dump_select_ir", "dump_select_asm", "dump_select_both"};
+  for (unsigned I = 0; I != 3; ++I) {
+    if (I == 0) ejit_dump_func_ir(Names[I]);
+    if (I == 1) ejit_dump_func_asm(Names[I]);
+    if (I == 2) ejit_dump_func(Names[I]);
+    compile(Names[I]);
+    std::string IR = print(Names[I], DumpFormat::IR);
+    std::string ASM = print(Names[I], DumpFormat::Assembly);
+    EXPECT_EQ(IR.find("=== dump IR begin") != std::string::npos, I != 1);
+    EXPECT_EQ(ASM.find("=== dump ASM begin") != std::string::npos,
+              I != 0 && DumpHasAssembly);
+    EXPECT_EQ(IR.find("=== dump ASM begin"), std::string::npos);
+    EXPECT_EQ(ASM.find("=== dump IR begin"), std::string::npos);
+    if (I == 0) EXPECT_NE(IR.find("asm_size=0"), std::string::npos);
+    if (I == 1) EXPECT_NE(ASM.find("ir_size=0"), std::string::npos);
+    if (I == 1 || !DumpHasAssembly)
+      EXPECT_NE((I == 1 ? IR : ASM).find("unavailable"), std::string::npos);
+  }
+  // An IR-only recompile replaces the old ASM too; never print stale text.
+  ejit_dump_func_ir("dump_select_both");
+  compile("dump_select_both");
+  EXPECT_NE(print("dump_select_both", DumpFormat::Assembly).find("unavailable"),
+            std::string::npos);
+  ejit_dump_func(nullptr);
+  EXPECT_NE(print("dump_select_ir", DumpFormat::IR).find("ret i32 42"),
+            std::string::npos);
+  testing::internal::CaptureStdout();
+  dump_all_ir();
+  std::string IR = testing::internal::GetCapturedStdout();
+  testing::internal::CaptureStdout();
+  dump_all_asm();
+  std::string ASM = testing::internal::GetCapturedStdout();
+  EXPECT_NE(IR.find("stored=dump_select_ir"), std::string::npos);
+  EXPECT_NE(ASM.find("stored=dump_select_asm"), std::string::npos);
+  EXPECT_EQ(IR.find("=== dump ASM begin"), std::string::npos);
+  EXPECT_EQ(ASM.find("=== dump IR begin"), std::string::npos);
+}
+
+TEST_F(EJitDumpSelection, SharedSelectionDisableAndTier1) {
+  auto Shared = std::make_unique<EJitSharedTaskPoolState>();
+  ejit_dump_func_ir("*");
+  setDumpSharedState(Shared.get());
+  EXPECT_EQ(Shared->dump.filterEnabled.loadAcquire(), 3u);
+  compile("dump_shared_ir");
+  EXPECT_GT(Shared->dump.irSize, 0u);
+  EXPECT_EQ(Shared->dump.asmSize, 0u);
+  // Model a peer changing the shared selection, without changing local state.
+  Shared->dump.filterEnabled.storeRelease(5u);
+  compile("dump_shared_asm");
+  EXPECT_EQ(Shared->dump.irSize, 0u);
+  EXPECT_EQ(Shared->dump.asmSize != 0, DumpHasAssembly);
+  Shared->dump.filterEnabled.storeRelease(0u);
+  Shared->dump.hasDump.storeRelease(0u);
+  compile("dump_peer_disabled");
+  EXPECT_FALSE(printDumped("dump_peer_disabled", DumpFormat::IR));
+  EXPECT_EQ(Shared->dump.hasDump.loadAcquire(), 0u);
+  ejit_dump_func("*");
+  EXPECT_EQ(Shared->dump.filterEnabled.loadAcquire(), 1u);
+  compile("dump_select_tier1", CompileTier::Instrumented);
+  EXPECT_EQ(Shared->dump.hasDump.loadAcquire(), 0u);
+  EXPECT_FALSE(printDumped("dump_select_tier1", DumpFormat::IR));
+  compile("dump_select_tier1", CompileTier::PGOUse);
+  EXPECT_NE(print("dump_select_tier1", DumpFormat::IR).find("tier=tier2"),
+            std::string::npos);
+  setDumpSharedState(nullptr);
+}
+
+TEST_F(EJitDumpSelection, PrintsAll130Entries) {
+  ejit_dump_func_ir("*");
+  for (unsigned I = 0; I != 130; ++I)
+    compile("dump_many_" + std::to_string(I));
+  ejit_dump_func_ir("");
+  testing::internal::CaptureStdout();
+  dump_all_ir();
+  std::string IR = testing::internal::GetCapturedStdout();
+  for (unsigned I = 0; I != 130; ++I)
+    EXPECT_NE(IR.find("stored=dump_many_" + std::to_string(I) + " tier="),
+              std::string::npos);
+  EXPECT_EQ(IR.find("=== dump ASM begin"), std::string::npos);
+}
+
+TEST_F(EJitDumpSelection, Real64SamplesBeforeFinalCapture) {
+  for (auto Format : {DumpFormat::IR, DumpFormat::Assembly, DumpFormat::Both}) {
+    std::string Name = "dump_real64_" + std::to_string(unsigned(Format));
+    setDumpFuncFilter(Name, Format);
+    Profile.clear();
+    compile(Name, CompileTier::Instrumented, 64);
+    EXPECT_FALSE(printDumped(Name.c_str(), Format));
+    std::vector<std::string> Names(Engine->getLastCounterNames().begin(),
+                                   Engine->getLastCounterNames().end());
+    ASSERT_FALSE(Names.empty());
+    std::vector<PgoCounterRef> Refs;
+    for (const std::string &N : Names) {
+      auto Counter = Engine->lookup(NextKey - 1, "__profc_" + N);
+      auto Data = Engine->lookup(NextKey - 1, "__profd_" + N);
+      ASSERT_TRUE(bool(Counter));
+      ASSERT_TRUE(bool(Data));
+      EXPECT_EQ(*reinterpret_cast<const uint64_t *>(*Counter), 64u);
+      Refs.push_back({N.c_str(), reinterpret_cast<uintptr_t>(*Counter),
+                      reinterpret_cast<uintptr_t>(*Data)});
+    }
+    Profile = synthesizeProfileBuffer(Refs);
+    ASSERT_FALSE(Profile.empty());
+    compile(Name, CompileTier::PGOUse);
+    std::string Text = print(Name.c_str(), Format);
+    EXPECT_NE(Text.find("tier=tier2"), std::string::npos);
+    EXPECT_EQ(Text.find("=== dump IR begin") != std::string::npos,
+              Format != DumpFormat::Assembly);
+    EXPECT_EQ(Text.find("=== dump ASM begin") != std::string::npos,
+              Format != DumpFormat::IR && DumpHasAssembly);
+  }
+}
+#endif
+
+#ifndef EJIT_DUMP_SUPPORT
+TEST(EJitDump, SelectiveApisRemainLinkableWhenDisabled) {
+  ejit_dump_func_ir("*");
+  ejit_dump_func_asm("*");
+  dump_all_ir();
+  dump_all_asm();
+  EXPECT_FALSE(printDumped(nullptr, DumpFormat::IR));
+  EXPECT_FALSE(printDumped(nullptr, DumpFormat::Assembly));
+  setDumpFuncFilter("", DumpFormat::Both);
+}
+#endif
+
 static int nestedEntryWrapper(int X) { return X + 100; }
 static int wrongNestedEntryWrapper(int X) { return X + 1000; }
 
@@ -190,7 +393,9 @@ TEST(EJitOrcEngine, NestedEntryResolvesThroughRegisteredWrapper) {
   {
     LLVMContext Ctx;
     Module M("nested_entries", Ctx);
-    M.setTargetTriple(Triple("x86_64-unknown-linux-gnu"));
+    // This test executes the generated function, so its IR must target the
+    // host running the test rather than assuming an x86_64 build machine.
+    M.setTargetTriple(Triple(sys::getDefaultTargetTriple()));
     auto *I32 = Type::getInt32Ty(Ctx);
     auto *FT = FunctionType::get(I32, {I32}, false);
     auto EntryMD = [&]() {
@@ -236,6 +441,9 @@ TEST(EJitOrcEngine, NestedEntryResolvesThroughRegisteredWrapper) {
       Engine->loadBitcodeModule(Bitcode, Ctx.cacheKey, Ctx.fnName)));
   auto FnOrErr = Engine->lookup(Ctx.cacheKey, Ctx.fnName);
   ASSERT_TRUE(static_cast<bool>(FnOrErr));
+#ifdef EJIT_CODE_POOL_BATCHED_PUBLISH
+  ASSERT_FALSE(errorToBool(Engine->flushPendingCode()));
+#endif
   Engine->setActiveContext(nullptr);
 
   using FnTy = int (*)(int);
@@ -251,6 +459,9 @@ TEST(EJitOrcEngine, NestedEntryResolvesThroughRegisteredWrapper) {
       Engine->loadBitcodeModule(Bitcode, Ctx.cacheKey, Ctx.fnName)));
   FnOrErr = Engine->lookup(Ctx.cacheKey, Ctx.fnName);
   ASSERT_TRUE(static_cast<bool>(FnOrErr));
+#ifdef EJIT_CODE_POOL_BATCHED_PUBLISH
+  ASSERT_FALSE(errorToBool(Engine->flushPendingCode()));
+#endif
   Engine->setActiveContext(nullptr);
   Fn = reinterpret_cast<FnTy>(*FnOrErr);
   EXPECT_EQ(Fn(5), 6);
@@ -288,6 +499,14 @@ struct EJitOptimizerTestAccess : EJitOptimizer {
 };
 } // namespace ejit
 } // namespace llvm
+
+// ejit_status_t values mirrored locally. EJitError::code is a plain int that
+// stores ejit_status_t codes (see EJitRuntime.h). The C header is not included
+// here because it conflicts with the local extern "C" test declarations further
+// down (which intentionally use a private signature for the C API).
+static constexpr int kEjitStatusOk = 0;             // EJIT_OK
+static constexpr int kEjitStatusInvalidParam = -1;  // EJIT_ERR_INVALID_PARAM
+static constexpr int kEjitStatusCompileFailed = -3; // EJIT_ERR_COMPILE_FAILED
 
 //===----------------------------------------------------------------------===//
 // EJitRegistrationStore tests (T3-08)
@@ -836,6 +1055,73 @@ TEST(EJit, TaskpoolRegistrationFrozenAfterConstruction) {
   EXPECT_EQ(ejit.getRegistry().getArrays("frozen_period"), nullptr);
 }
 
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+TEST(EJit, PublicSymbolRegistrationFollowsFreezeContract) {
+  int OriginalValue = 7;
+  int ReplacementValue = 9;
+  const char *Symbol = "public_registration_contract_value";
+  EJitRegistrationStore::instance().registerSymbol(Symbol, &OriginalValue);
+  EJit ejit(Config{});
+  ASSERT_FALSE(ejit.initFailed());
+  ASSERT_NE(ejit.compileDriver(), nullptr);
+  const size_t Before =
+      ejit.compileDriver()->stagedUserSymbolCountForTest();
+
+  std::string Bitcode;
+  {
+    LLVMContext Ctx;
+    Module M("public_registration_contract", Ctx);
+    auto *I32 = Type::getInt32Ty(Ctx);
+    auto *Value = new GlobalVariable(M, I32, false,
+        GlobalValue::ExternalLinkage, nullptr, Symbol);
+    auto *F = Function::Create(FunctionType::get(I32, false),
+        GlobalValue::ExternalLinkage, "read_public_binding", M);
+    F->setMetadata(MD_EJIT_METADATA,
+                   MDNode::get(Ctx, {MDNode::get(
+                       Ctx, MDString::get(Ctx, TAG_EJIT_ENTRY))}));
+    IRBuilder<> B(BasicBlock::Create(Ctx, "entry", F));
+    B.CreateRet(B.CreateLoad(I32, Value));
+    raw_string_ostream OS(Bitcode);
+    WriteBitcodeToFile(M, OS);
+  }
+  using ReadValue = int (*)();
+  ReadValue Published = nullptr;
+  auto CompileAndRead = [&](uint64_t Key) {
+    ASSERT_TRUE(ejit.compileDriver()->ensureJitEngine());
+    auto *Engine = ejit.compileDriver()->getJitEngine();
+    SpecializationContext Ctx;
+    Ctx.fnName = "read_public_binding";
+    Ctx.cacheKey = Key;
+    Engine->setActiveContext(&Ctx);
+    auto LoadError = Engine->loadBitcodeModule(Bitcode, Key, Ctx.fnName);
+    if (LoadError) {
+      Engine->setActiveContext(nullptr);
+      FAIL() << toString(std::move(LoadError));
+    }
+    auto Fn = Engine->lookup(Key, Ctx.fnName);
+    Engine->setActiveContext(nullptr);
+    if (!Fn)
+      FAIL() << toString(Fn.takeError());
+#ifdef EJIT_CODE_POOL_BATCHED_PUBLISH
+    auto FlushError = Engine->flushPendingCode();
+    if (FlushError)
+      FAIL() << toString(std::move(FlushError));
+#endif
+    Published = reinterpret_cast<ReadValue>(*Fn);
+    EXPECT_EQ(Published(), OriginalValue);
+  };
+
+  ASSERT_TRUE(ejit.registrationFrozen());
+  CompileAndRead(0xc101);
+  ASSERT_NE(Published, nullptr);
+  auto OriginalCode = Published;
+  ejit.registerSymbol(Symbol, &ReplacementValue);
+  EXPECT_EQ(ejit.compileDriver()->stagedUserSymbolCountForTest(), Before);
+  CompileAndRead(0xc102);
+  EXPECT_EQ(OriginalCode(), OriginalValue);
+}
+#endif // EJIT_SRE_TASKPOOL_TESTING
+
 //===----------------------------------------------------------------------===//
 // C API tests with runtime-dynamic cellIdx (T3-21)
 //===----------------------------------------------------------------------===//
@@ -1076,6 +1362,13 @@ TEST(EJitCApiTaskpool, MissingRegistrationFixupsAreSkipped) {
 // ejit_init; post-init register_* calls are rejected and mutate nothing.
 TEST(EJitCApiTaskpool, RegistrationFrozenAfterInit) {
   resetTaskpoolRegState();
+  int PreInitSymbol = 7;
+  ejit_register_symbol("pre_init_symbol", &PreInitSymbol);
+  auto Staged = EJitRegistrationStore::instance().consume();
+  ASSERT_EQ(Staged.userSymbols.size(), 1u);
+  EXPECT_EQ(Staged.userSymbols[0].name, "pre_init_symbol");
+  EXPECT_EQ(Staged.userSymbols[0].addr, &PreInitSymbol);
+  ejit_register_symbol("pre_init_symbol", &PreInitSymbol);
   ASSERT_EQ(ejit_init(nullptr), EJIT_OK_C);
   // A period registered AFTER init is rejected (frozen): the name is therefore
   // not a registered period, so activate cannot find it.
@@ -1083,9 +1376,17 @@ TEST(EJitCApiTaskpool, RegistrationFrozenAfterInit) {
   ejit_register_period_array("post_period", "arr", arr, 8); // frozen no-op
   EXPECT_NE(ejit_activate("post_period", 0), EJIT_OK_C);
   EXPECT_FALSE(ejit_is_active("post_period", 0));
+  auto PeriodError = EJitRegistrationStore::instance().consumeError();
+  EXPECT_EQ(PeriodError.code, kEjitStatusInvalidParam);
+  EXPECT_EQ(PeriodError.funcName, "post_period");
   // Bitcode / static-var registration after init is likewise frozen (no crash,
   // no mutation). The void ABI cannot return a status; the key invariant is
   // that nothing observable changes.
+  int symbol = 0;
+  ejit_register_symbol("post_symbol", &symbol);
+  auto SymbolError = EJitRegistrationStore::instance().consumeError();
+  EXPECT_EQ(SymbolError.code, kEjitStatusInvalidParam);
+  EXPECT_EQ(SymbolError.funcName, "post_symbol");
   const uint8_t bc[] = {1, 2, 3, 4};
   ejit_register_bitcode("post_fn", bc, sizeof(bc));
   int sv = 0;
@@ -1157,8 +1458,15 @@ TEST(EJitCApiTaskpool, IcacheSlotRegistrationCarriesTheSentinel) {
                             &missFnStandIn);
   ejit_register_icache_slot("guarded_c_fn", &guardedCells[0], 1, nullptr);
 
-  Config Cfg;
-  EJit ejit(Cfg);
+  // This test pins the C-ABI sentinel/guarded registration contract itself.
+  // Keep it out of the profile window: in an audit build Config{} enables the
+  // default profile-audit mode, whose icacheFill guard must reject the fake
+  // unpublished pointers used below. The audit/PGO rejection and real Tier-2
+  // fill are covered by SharedPgoInlineCacheWaitsForTier2.
+  Config TestConfig;
+  TestConfig.enablePgo = false;
+  TestConfig.enableProfileAudit = false;
+  EJit ejit(TestConfig);
   ASSERT_FALSE(ejit.initFailed());
   EJitSharedTaskPool *sp = ejit.sharedTaskPool();
   ASSERT_NE(sp, nullptr);
@@ -1170,15 +1478,8 @@ TEST(EJitCApiTaskpool, IcacheSlotRegistrationCarriesTheSentinel) {
                  sp->icacheBeginResolve());
   sp->icacheFill(guardedIdx, reinterpret_cast<void *>(0x3000), id, 1,
                  sp->icacheBeginResolve());
-  if (Cfg.enablePgo || Cfg.enableProfileAudit) {
-    // Audit sampling must not let unregistered mock pointers bypass Tier-1.
-    // Real Tier-2 publication/fill is covered by the production PGO tests.
-    ASSERT_EQ(sentinelCells[3], reinterpret_cast<uintptr_t>(&missFnStandIn));
-    ASSERT_EQ(guardedCells[3], 0u);
-  } else {
-    ASSERT_EQ(sentinelCells[3], 0x2000u);
-    ASSERT_EQ(guardedCells[3], 0x3000u);
-  }
+  ASSERT_EQ(sentinelCells[3], 0x2000u);
+  ASSERT_EQ(guardedCells[3], 0x3000u);
 
   // The public activate path drains: sentinel slot -> &MissFn, guarded slot
   // -> 0. This is the C-ABI end of the contract the SharedTaskPool tests pin
@@ -1834,6 +2135,9 @@ attributes #0 = { "target-features"="+sve2,-neon" }
       Engine->loadBitcodeModule(Bitcode, Spec.cacheKey, Spec.fnName)));
   auto FnOrErr = Engine->lookup(Spec.cacheKey, Spec.fnName);
   ASSERT_TRUE(static_cast<bool>(FnOrErr));
+#ifdef EJIT_CODE_POOL_BATCHED_PUBLISH
+  ASSERT_FALSE(errorToBool(Engine->flushPendingCode()));
+#endif
   Engine->setActiveContext(nullptr);
 
   int32_t Src[64], Dst[64];

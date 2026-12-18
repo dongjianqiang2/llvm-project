@@ -15,6 +15,8 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -22,6 +24,8 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
@@ -57,6 +61,72 @@ extern cl::opt<unsigned> EJitWarnFewPeriodConst;
 extern cl::opt<unsigned> EJitExternalizeMinInsts;
 
 #define DEBUG_TYPE "ejit-register-bitcode"
+
+static cl::opt<std::string> EJitMultiVersionFuncs(
+    "ejit-multi-version-funcs",
+    cl::desc("Newline-separated exact linkage names selecting EJIT "
+             "multi-version entries; other entries preserve runtime "
+             "dimensions and attempt representative sharing"),
+    cl::value_desc("filename"), cl::init(""));
+
+namespace {
+struct EntryVersionPolicy {
+  bool Explicit = false;
+  StringSet<> Listed;
+
+  unsigned get(StringRef Name) const {
+    if (!Explicit)
+      return EJIT_VERSION_POLICY_INHERIT;
+    return Listed.contains(Name) ? EJIT_VERSION_POLICY_TRADITIONAL
+                                 : EJIT_VERSION_POLICY_SELECTED;
+  }
+};
+} // namespace
+
+static EntryVersionPolicy readEntryVersionPolicy() {
+  EntryVersionPolicy Policy;
+  Policy.Explicit = EJitMultiVersionFuncs.getNumOccurrences() != 0;
+  if (!Policy.Explicit)
+    return Policy;
+  if (EJitMultiVersionFuncs.empty())
+    report_fatal_error("-ejit-multi-version-funcs: filename must not be empty",
+                       /*gen_crash_diag=*/false);
+
+  auto Buffer = MemoryBuffer::getFile(EJitMultiVersionFuncs);
+  if (!Buffer)
+    report_fatal_error(Twine("-ejit-multi-version-funcs: cannot read '") +
+                           EJitMultiVersionFuncs + "': " +
+                           Buffer.getError().message(),
+                       /*gen_crash_diag=*/false);
+
+  StringRef Remaining = (*Buffer)->getBuffer();
+  unsigned LineNumber = 0;
+  while (!Remaining.empty()) {
+    auto LineAndRest = Remaining.split('\n');
+    StringRef Name = LineAndRest.first.trim();
+    Remaining = LineAndRest.second;
+    ++LineNumber;
+    if (Name.empty() || Name.starts_with("#"))
+      continue;
+    // Raw linkage names, not @-prefixed IR operands, quoted strings, source
+    // signatures, or patterns. Also accept MSVC's ? and @ decoration.
+    auto IsInitial = [](char C) {
+      return isAlpha(C) || C == '_' || C == '.' || C == '$' || C == '-' ||
+             C == '?';
+    };
+    if (!IsInitial(Name.front()) ||
+        !llvm::all_of(Name, [&](char C) {
+          return IsInitial(C) || isDigit(C) || C == '@';
+        }))
+      report_fatal_error(Twine("-ejit-multi-version-funcs: '") +
+                             EJitMultiVersionFuncs + "':" + Twine(LineNumber) +
+                             ": malformed function name; expected an exact "
+                             "linkage name",
+                         /*gen_crash_diag=*/false);
+    Policy.Listed.insert(Name);
+  }
+  return Policy;
+}
 
 /// Deterministic process-wide unique registration key for an internal
 /// closure helper. Internal names are unique per module only — two TUs can
@@ -1032,13 +1102,15 @@ static void collectFunctionsFromConstant(Constant *C,
 static void
 generateRegistryTable(Module &M, const SmallVectorImpl<Function *> &EntryFuncs,
                       ArrayRef<RegistrationSymbol> Symbols,
-                      GlobalVariable *BitcodeGV);
+                      GlobalVariable *BitcodeGV,
+                      const EntryVersionPolicy &Policy);
 
 static void generateRegisterCall(Module &M, GlobalVariable *BitcodeGV,
                                  const SmallVectorImpl<Function *> &EntryFuncs,
                                  const SetVector<Function *> &ClosureFuncs,
                                  const SetVector<GlobalVariable *> &ClosureGlobals,
-                                 const SetVector<Function *> &ToExternalize) {
+                                 const SetVector<Function *> &ToExternalize,
+                                 const EntryVersionPolicy &Policy) {
   LLVMContext &Ctx = M.getContext();
   auto *VoidTy = Type::getVoidTy(Ctx);
   auto *PtrTy = PointerType::getUnqual(Ctx);
@@ -1055,11 +1127,21 @@ static void generateRegisterCall(Module &M, GlobalVariable *BitcodeGV,
 
   for (Function *F : EntryFuncs) {
     IRBuilder<> Builder(Ret);
+    Constant *Name = Builder.CreateGlobalString(F->getName());
     Builder.CreateCall(Callee, {
-        Builder.CreateGlobalString(F->getName()),
+        Name,
         Builder.CreateBitCast(BitcodeGV, PtrTy),
         ConstantInt::get(I64Ty, BitcodeGV->getValueType()->getArrayNumElements())
     });
+    if (Policy.Explicit) {
+      auto *I32Ty = Type::getInt32Ty(Ctx);
+      FunctionCallee RegisterPolicy = M.getOrInsertFunction(
+          "ejit_register_version_policy",
+          FunctionType::get(VoidTy, {PtrTy, I32Ty}, false));
+      Builder.CreateCall(RegisterPolicy,
+                         {Name,
+                          ConstantInt::get(I32Ty, Policy.get(F->getName()))});
+    }
   }
 
   // Auto-register external symbols referenced by the closure so the JIT
@@ -1078,7 +1160,7 @@ static void generateRegisterCall(Module &M, GlobalVariable *BitcodeGV,
     appendToGlobalCtors(M, AutoReg, EJIT_CTOR_PRIORITY);
 
   // Always build the static registry table for bare-metal / testing fallback.
-  generateRegistryTable(M, EntryFuncs, Symbols.Section, BitcodeGV);
+  generateRegistryTable(M, EntryFuncs, Symbols.Section, BitcodeGV, Policy);
 }
 
 /// Emit this translation unit's bitcode registry entries as a private array in
@@ -1089,7 +1171,8 @@ static void generateRegisterCall(Module &M, GlobalVariable *BitcodeGV,
 static void
 generateRegistryTable(Module &M, const SmallVectorImpl<Function *> &EntryFuncs,
                       ArrayRef<RegistrationSymbol> Symbols,
-                      GlobalVariable *BitcodeGV) {
+                      GlobalVariable *BitcodeGV,
+                      const EntryVersionPolicy &Policy) {
   LLVMContext &Ctx = M.getContext();
   auto *I32Ty = Type::getInt32Ty(Ctx);
   auto *PtrTy = PointerType::getUnqual(Ctx);
@@ -1115,6 +1198,14 @@ generateRegistryTable(Module &M, const SmallVectorImpl<Function *> &EntryFuncs,
         ConstantInt::get(I64Ty,
             BitcodeGV->getValueType()->getArrayNumElements()),// bitcode size
     }));
+    if (Policy.Explicit)
+      Entries.push_back(ConstantStruct::get(EntryTy, {
+          ConstantInt::get(I32Ty, EJIT_REG_VERSION_POLICY),
+          ConstantExpr::getBitCast(NameGV, PtrTy),
+          ConstantPointerNull::get(PtrTy),
+          ConstantPointerNull::get(PtrTy),
+          ConstantInt::get(I64Ty, Policy.get(F->getName())),
+      }));
   }
 
   for (const auto &S : Symbols) {
@@ -1155,6 +1246,8 @@ generateRegistryTable(Module &M, const SmallVectorImpl<Function *> &EntryFuncs,
 PreservedAnalyses
 EJitRegisterBitcodePass::run(Module &M, ModuleAnalysisManager &) {
   LLVM_DEBUG(dbgs() << "ejit-register-bitcode: running on " << M.getName() << "\n");
+  // A bad option must not silently succeed in a TU without entry functions.
+  EntryVersionPolicy Policy = readEntryVersionPolicy();
   SmallVector<Function *, 4> EntryFuncs;
   collectEntryFunctions(M, EntryFuncs);
   if (EntryFuncs.empty()) {
@@ -1183,7 +1276,7 @@ EJitRegisterBitcodePass::run(Module &M, ModuleAnalysisManager &) {
                           ToExternalize);
   GlobalVariable *BitcodeGV = embedBitcode(M, Bitcode);
   generateRegisterCall(M, BitcodeGV, EntryFuncs, ClosureFuncs, ClosureGlobals,
-                       ToExternalize);
+                       ToExternalize, Policy);
 
   return PreservedAnalyses::none();
 }

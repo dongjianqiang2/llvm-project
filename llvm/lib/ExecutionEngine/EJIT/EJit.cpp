@@ -61,6 +61,19 @@ EJit::EJit(const Config &config) : config_(config) {
   EJIT_DIAG_VERBOSE("constructing: mode=%d opt=%d", (int)config.compileMode,
                     (int)config.optLevel);
 
+  // Reject unsupported representative policy before consuming registrations,
+  // constructing a driver/collector, or starting a worker. Audit diagnostics
+  // may accompany online PGO; audit-only means enablePgo is false.
+  if (config_.enableRepresentativeSharing &&
+      (!config_.enablePgo ||
+       config_.representativeIdleTimeoutTicks == 0 ||
+       config_.compileMode != CompileMode::Async)) {
+    recordInitError(EJIT_ERR_INVALID_PARAM,
+                    "representative sharing requires Async + normal online PGO",
+                    "");
+    return;
+  }
+
   // Create all runtime components
   runtimeState_ = std::make_unique<EJitRuntimeState>();
   moduleLoader_ = std::make_unique<EJitModuleLoader>();
@@ -108,6 +121,15 @@ EJit::EJit(const Config &config) : config_(config) {
         case EJIT_REG_PERIOD_ARRAY:
           reg.registerArray(e->name1, e->name2, const_cast<void *>(e->ptr),
                             e->size);
+          break;
+        case EJIT_REG_VERSION_POLICY:
+          if (!e->name1 || e->ptr || e->name2 ||
+              e->size > EJIT_VERSION_POLICY_SELECTED ||
+              !moduleLoader_->registerVersionPolicy(
+                  e->name1, static_cast<uint32_t>(e->size)))
+            recordInitError(EJIT_ERR_INVALID_PARAM,
+                            "version policy registration rejected (invalid or "
+                            "conflicting policy)", e->name1 ? e->name1 : "");
           break;
         case EJIT_REG_STATIC_VAR:
           reg.registerStaticVar(e->name1, const_cast<void *>(e->ptr));
@@ -232,6 +254,12 @@ EJit::EJit(const Config &config) : config_(config) {
                         "funcIndex capacity, or conflicting re-register)",
                         be.funcName);
 
+    for (const auto &Policy : data.versionPolicies)
+      if (!moduleLoader_->registerVersionPolicy(Policy.funcName, Policy.policy))
+        recordInitError(EJIT_ERR_INVALID_PARAM,
+                        "version policy registration rejected (invalid or "
+                        "conflicting policy)", Policy.funcName);
+
     // Populate period registry (constructor path)
     PeriodArrayRegistry &reg = runtimeState_->getRegistry();
     for (auto &pa : data.periodArrays)
@@ -273,6 +301,9 @@ EJit::EJit(const Config &config) : config_(config) {
   compileDriver_->registerSymbol(
       "ejit_vp_record_scalar",
       reinterpret_cast<void *>(&ejit_vp_record_scalar));
+  compileDriver_->registerSymbol(
+      "ejit_vp_record_scalar_session",
+      reinterpret_cast<void *>(&ejit_vp_record_scalar_session));
 #endif
 
   // Freeze registration before starting the shared worker. Off neither attaches
@@ -280,6 +311,11 @@ EJit::EJit(const Config &config) : config_(config) {
   if (!initFailed_) {
     regPhase_ = RegistrationPhase::Frozen;
     if (config_.compileMode == CompileMode::Async) {
+      if (config_.enablePgo || config_.enableProfileAudit)
+        compileDriver_->sharedTaskPool()->setPgoEnabled(
+            true, kEJitRepresentativeDispatchQuota,
+            EJIT_SRE_PGO_MAX_CONCURRENT_PROFILES,
+            EJitSharedTaskPool::DefaultSampleInterval);
       bool poolOk = compileDriver_->startSharedTaskPool();
       if (!poolOk) {
         // Distinguish "the engine failed to build on the winner" from a genuine
@@ -314,14 +350,6 @@ EJit::EJit(const Config &config) : config_(config) {
         EJIT_DIAG("ORC engine skipped: not the compile owner");
       } else {
         EJIT_DIAG("taskpool async init complete: worker running");
-        // PGO and the default-off profile audit share the temporary
-        // Instrumented-tier hit window. Audit-only mode publishes ordinary
-        // Baseline code after collecting the window.
-        if (config_.enablePgo || config_.enableProfileAudit) {
-          constexpr uint32_t kDefaultPgoThreshold = 64;
-          compileDriver_->sharedTaskPool()->setPgoEnabled(
-              true, kDefaultPgoThreshold);
-        }
       }
     } else {
       EJIT_DIAG_VERBOSE("taskpool off: AOT only");
@@ -471,7 +499,25 @@ void EJit::invalidateAllByPeriod(const std::string &periodName) {
 }
 
 void EJit::registerSymbol(const std::string &name, void *addr) {
-  compileDriver_->registerSymbol(name, addr);
+  // The worker reads the ORC user-symbol map without a concurrent-write
+  // protocol. Keep symbol registration under the same frozen contract as the
+  // other runtime registries; the C ABI wrapper records the rejection.
+  if (registrationFrozen()) {
+    EJIT_DIAG("registerSymbol reject name=%s: registration frozen",
+              name.c_str());
+    return;
+  }
+  if (compileDriver_)
+    compileDriver_->registerSymbol(name, addr);
+}
+
+bool EJit::registerVersionPolicy(const std::string &funcName, uint32_t policy) {
+  if (registrationFrozen()) {
+    EJIT_DIAG("registerVersionPolicy reject func=%s: registration frozen",
+              funcName.c_str());
+    return false;
+  }
+  return moduleLoader_->registerVersionPolicy(funcName, policy);
 }
 
 bool EJit::registerBitcode(const std::string &funcName, const uint8_t *data,
@@ -558,6 +604,21 @@ void EJit::printRegistry() const {
   for (const auto &sv : reg.getStaticVars()) {
     EJIT_DIAG_RAW("  var=%s addr=%p", sv.varName.c_str(), sv.varAddr);
     ejitDiagPrintThrottle();
+  }
+}
+
+void EJit::printVersionPolicies() const {
+  auto Policies = moduleLoader_->versionPoliciesByName();
+  size_t Listed = 0;
+  for (const auto &KV : Policies)
+    if (KV.second == EJIT_VERSION_POLICY_TRADITIONAL)
+      ++Listed;
+  EJIT_DIAG_RAW("multi-version list (%zu):", Listed);
+  for (const auto &KV : Policies) {
+    if (KV.second != EJIT_VERSION_POLICY_TRADITIONAL)
+      continue;
+    EJIT_DIAG_RAW("  %s", KV.first.c_str());
+    ejitDiagPrintThrottle(20);
   }
 }
 

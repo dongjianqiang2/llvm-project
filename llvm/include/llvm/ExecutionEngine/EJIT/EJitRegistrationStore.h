@@ -29,6 +29,11 @@ struct BitcodeEntry {
   size_t size;
 };
 
+struct VersionPolicyEntry {
+  std::string funcName;
+  uint32_t policy;
+};
+
 struct PeriodArrayEntry {
   std::string periodName;
   std::string varName;
@@ -65,6 +70,7 @@ struct RegistrationError {
 
 struct StoredData {
   std::vector<BitcodeEntry> bitcodes;
+  std::vector<VersionPolicyEntry> versionPolicies;
   std::vector<PeriodArrayEntry> periodArrays;
   std::vector<StaticVarEntry> staticVars;
   std::vector<SymbolEntry> userSymbols;
@@ -75,7 +81,7 @@ struct StoredData {
     // Bounds and the allocation lookup supplement generated registrations and
     // must not suppress table discovery when constructors are disabled.
     return bitcodes.empty() && periodArrays.empty() && staticVars.empty() &&
-           userSymbols.empty();
+           userSymbols.empty() && versionPolicies.empty();
   }
 };
 
@@ -92,6 +98,7 @@ public:
 
   void registerBitcode(const std::string &funcName, const uint8_t *data,
                        size_t size);
+  bool registerVersionPolicy(const std::string &funcName, uint32_t policy);
   void registerPeriodArray(const std::string &periodName,
                            const std::string &varName, void *baseAddr,
                            uint64_t arraySize);
@@ -120,6 +127,7 @@ private:
 
   MutexType mutex_;
   std::vector<BitcodeEntry> bitcodes_;
+  std::vector<VersionPolicyEntry> versionPolicies_;
   std::vector<PeriodArrayEntry> periodArrays_;
   std::vector<StaticVarEntry> staticVars_;
   std::vector<PointerPeriodBoundsEntry> pointerPeriodBounds_;

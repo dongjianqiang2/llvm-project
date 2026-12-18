@@ -1,0 +1,29 @@
+# RUN: split-file %s %t
+# RUN: %clang -target aarch64-unknown-linux-gnu -O0 -S -emit-llvm -MD -MF %t/md.d -MT output.o -mllvm -ejit-multi-version-funcs=%t/policy.cfg %t/input.c -o %t/md.ll
+# RUN: FileCheck %s --check-prefix=DEP -DCFG=%t/policy.cfg < %t/md.d
+# RUN: %clang -target aarch64-unknown-linux-gnu -O0 -S -emit-llvm -MMD -MF %t/mmd.d -MT output.o -mllvm --ejit-multi-version-funcs -mllvm %t/policy.cfg %t/input.c -o %t/mmd.ll
+# RUN: FileCheck %s --check-prefix=DEP -DCFG=%t/policy.cfg < %t/mmd.d
+# RUN: %clang -target aarch64-unknown-linux-gnu -M -MF %t/m.d -MT output.o -mllvm -ejit-multi-version-funcs=%t/policy.cfg %t/input.c
+# RUN: FileCheck %s --check-prefix=DEP -DCFG=%t/policy.cfg < %t/m.d
+# RUN: %clang -target aarch64-unknown-linux-gnu -MM -MF %t/mm.d -MT output.o -mllvm --ejit-multi-version-funcs=%t/policy.cfg %t/input.c
+# RUN: FileCheck %s --check-prefix=DEP -DCFG=%t/policy.cfg < %t/mm.d
+# RUN: cp %t/policy.cfg "%t/with space.cfg"
+# RUN: %clang -target aarch64-unknown-linux-gnu -O0 -S -emit-llvm -MMD -MF %t/space.d -MT output.o -mllvm "-ejit-multi-version-funcs=%t/with space.cfg" %t/input.c -o %t/space.ll
+# RUN: FileCheck %s --check-prefix=SPACE < %t/space.d
+# RUN: %clang -target aarch64-unknown-linux-gnu -O0 -S -emit-llvm -MMD -MF %t/absent.d -MT output.o %t/input.c -o %t/absent.ll
+# RUN: FileCheck %s --check-prefix=ABSENT --implicit-check-not=.cfg < %t/absent.d
+# RUN: %clang -target aarch64-unknown-linux-gnu -O0 -S -emit-llvm -MMD -MF %t/roundtrip.d -MT output.o -Xclang -round-trip-args -mllvm -ejit-multi-version-funcs=%t/policy.cfg %t/input.c -o %t/roundtrip.ll
+# RUN: FileCheck %s --check-prefix=DEP -DCFG=%t/policy.cfg < %t/roundtrip.d
+#
+# DEP: output.o:
+# DEP: [[CFG]]
+# DEP-NOT: [[CFG]]
+# DEP: input.c
+# DEP-NOT: [[CFG]]
+# SPACE: with\ space.cfg
+# ABSENT: input.c
+#
+#--- input.c
+__attribute__((ejit_entry)) int foo(int x) { return x + 1; }
+#--- policy.cfg
+foo

@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
@@ -21,11 +22,14 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/ProfileData/InstrProf.h"
 #include "llvm/ProfileData/InstrProfReader.h"
 #include "llvm/ProfileData/InstrProfWriter.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Program.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "gtest/gtest.h"
@@ -33,41 +37,26 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
-#if defined(_WIN32) && defined(EJIT_SRE_CODE_POOL)
-#include <windows.h>
-#endif
 
 using namespace llvm;
 using namespace llvm::ejit;
 
-#if defined(_WIN32) && defined(EJIT_SRE_CODE_POOL)
-// Host implementations of the SRE memory primitives for the real ORC stress
-// test. These perform actual Windows virtual-memory allocation and RW->RX page
-// protection; Windows mappings are already backed by 4 KiB pages, so the SRE
-// large-page split operation has no additional host action.
-extern "C" void *SRE_MemDbgAlloc(unsigned int, unsigned char,
-                                 unsigned long Size, const char *,
-                                 unsigned int) {
-  return ::VirtualAlloc(nullptr, Size, MEM_RESERVE | MEM_COMMIT,
-                        PAGE_READWRITE);
-}
+// TestMain.cpp provides the executable path used by LLVM's child-process
+// tests. The parent process owns the timeout; the child owns all EJIT state.
+extern const char *TestMainArgv0;
 
-extern "C" unsigned split_2m_to_4k(unsigned long long, unsigned long long) {
-  return 0;
-}
-
-extern "C" unsigned enable_ex(unsigned, unsigned long long Va) {
-  DWORD OldProtect = 0;
-  void *Page = reinterpret_cast<void *>(static_cast<uintptr_t>(Va));
-  if (!::VirtualProtect(Page, 4096, PAGE_EXECUTE_READ, &OldProtect))
-    return static_cast<unsigned>(::GetLastError());
-  return ::FlushInstructionCache(::GetCurrentProcess(), Page, 4096) ? 0u : 1u;
-}
+#ifndef EJIT_SRE_TASKPOOL_WORKER_THROTTLE_MULT
+#define EJIT_SRE_TASKPOOL_WORKER_THROTTLE_MULT 1u
+#endif
+#ifndef EJIT_SRE_TASKPOOL_WORKER_THROTTLE_DELAY_TICKS
+#define EJIT_SRE_TASKPOOL_WORKER_THROTTLE_DELAY_TICKS 100u
 #endif
 
 static void markEJitEntry(Function &F) {
@@ -79,6 +68,86 @@ static void markEJitEntry(Function &F) {
 #if defined(EJIT_SRE_CODE_POOL) && defined(EJIT_CODE_POOL_BATCHED_PUBLISH)
 namespace {
 constexpr uint32_t RealCompileStressFunctions = 20;
+constexpr uint32_t RealCompileStressThrottleCalls =
+    RealCompileStressFunctions * 2u + 1u;
+constexpr uint64_t RealCompileStressThrottleMilliseconds =
+    static_cast<uint64_t>(EJIT_SRE_TASKPOOL_WORKER_THROTTLE_MULT) *
+    static_cast<uint64_t>(EJIT_SRE_TASKPOOL_WORKER_THROTTLE_DELAY_TICKS);
+// Leave ten seconds for process startup, ORC setup, and the actual compiles
+// after accounting for every configured scheduling delay.
+constexpr unsigned RealCompileStressChildTimeoutSeconds =
+    10u + static_cast<unsigned>(
+              (RealCompileStressThrottleCalls *
+                   RealCompileStressThrottleMilliseconds +
+               999u) /
+              1000u);
+constexpr char RealCompileStressChildEnv[] = "EJIT_REAL_ORC_TWENTY_CHILD";
+constexpr char RealCompileStressForceHangEnv[] =
+    "EJIT_REAL_ORC_TWENTY_FORCE_HANG";
+constexpr char RealCompileStressFilter[] =
+    "EJitPgo.RealOrcTwentyFunctionWorkerThrottleKeepsHeartbeatAlive";
+
+static void setEnvironment(StringRef Name, StringRef Value) {
+#if defined(_WIN32)
+  (void)_putenv_s(Name.str().c_str(), Value.str().c_str());
+#else
+  (void)setenv(Name.str().c_str(), Value.str().c_str(), 1);
+#endif
+}
+
+static void clearEnvironment(StringRef Name) {
+#if defined(_WIN32)
+  (void)_putenv_s(Name.str().c_str(), "");
+#else
+  (void)unsetenv(Name.str().c_str());
+#endif
+}
+
+class ScopedEnvironment {
+public:
+  ScopedEnvironment(StringRef Name, StringRef Value)
+      : name_(Name.str()), hadValue_(std::getenv(name_.c_str()) != nullptr) {
+    if (hadValue_)
+      previousValue_ = std::getenv(name_.c_str());
+    setEnvironment(name_, Value);
+  }
+
+  ~ScopedEnvironment() {
+    if (hadValue_)
+      setEnvironment(name_, previousValue_);
+    else
+      clearEnvironment(name_);
+  }
+
+private:
+  std::string name_;
+  std::string previousValue_;
+  bool hadValue_;
+};
+
+static int executeRealCompileStressChild(unsigned TimeoutSeconds,
+                                         bool ForceHang,
+                                         std::string &Error,
+                                         bool &ExecutionFailed) {
+  std::string Executable =
+      sys::fs::getMainExecutable(TestMainArgv0, nullptr);
+  if (Executable.empty()) {
+    Error = "could not resolve the EJIT test executable";
+    ExecutionFailed = true;
+    return -1;
+  }
+
+  SmallVector<StringRef, 2> Args;
+  Args.push_back(StringRef(Executable));
+  std::string FilterArg = "--gtest_filter=";
+  FilterArg += RealCompileStressFilter;
+  Args.push_back(StringRef(FilterArg));
+  ScopedEnvironment ChildMode(RealCompileStressChildEnv, "1");
+  ScopedEnvironment HangMode(RealCompileStressForceHangEnv,
+                             ForceHang ? "1" : "0");
+  return sys::ExecuteAndWait(Executable, Args, std::nullopt, {}, TimeoutSeconds,
+                             0, &Error, &ExecutionFailed);
+}
 
 struct RealCompileStressCtx {
   EJitOrcEngine *engine = nullptr;
@@ -185,6 +254,35 @@ static uint32_t applyStressArithmetic(uint32_t Value, uint32_t Func) {
 } // namespace
 
 TEST(EJitPgo, RealOrcTwentyFunctionWorkerThrottleKeepsHeartbeatAlive) {
+#if !defined(EJIT_CODE_POOL_BATCHED_PUBLISH)
+  GTEST_SKIP() << "requires EJIT_CODE_POOL_BATCHED_PUBLISH";
+#else
+  if (!std::getenv(RealCompileStressChildEnv)) {
+    std::string Error;
+    bool ExecutionFailed = false;
+    const int RC = executeRealCompileStressChild(
+        RealCompileStressChildTimeoutSeconds, /*ForceHang=*/false, Error,
+        ExecutionFailed);
+    ASSERT_FALSE(ExecutionFailed) << Error;
+    EXPECT_EQ(RC, 0)
+        << "real ORC worker child failed or exceeded the configured "
+        << RealCompileStressChildTimeoutSeconds << " second process budget";
+    RecordProperty("child_timeout_seconds",
+                   RealCompileStressChildTimeoutSeconds);
+    RecordProperty("configured_throttle_calls", RealCompileStressThrottleCalls);
+    RecordProperty("configured_throttle_ms",
+                   RealCompileStressThrottleMilliseconds);
+    return;
+  }
+
+  if (const char *ForceHang = std::getenv(RealCompileStressForceHangEnv);
+      ForceHang && StringRef(ForceHang) == "1") {
+    // The parent timeout test kills this child at a process boundary. This
+    // deliberately exercises the same hard-stop path as a stuck worker.
+    std::this_thread::sleep_for(std::chrono::seconds(30));
+    return;
+  }
+
   InitializeNativeTarget();
   InitializeNativeTargetAsmPrinter();
 
@@ -231,7 +329,8 @@ TEST(EJitPgo, RealOrcTwentyFunctionWorkerThrottleKeepsHeartbeatAlive) {
   Pool.setMode(EJitCompileMode::Async);
   RealHostDelayCtx Delay{Shared.get(), &Compile};
   Pool.setWorkerIdleHook(&realHostPlatformDelay, &Delay);
-  ASSERT_EQ(Pool.init(), EJitSharedTaskPool::InitResult::BecameOwner);
+  const auto InitResult = Pool.init();
+  ASSERT_EQ(InitResult, EJitSharedTaskPool::InitResult::BecameOwner);
 
   for (uint32_t Func = 0; Func != RealCompileStressFunctions; ++Func)
     ASSERT_EQ(Pool.compileOrGet(Func, nullptr, 0,
@@ -286,7 +385,7 @@ TEST(EJitPgo, RealOrcTwentyFunctionWorkerThrottleKeepsHeartbeatAlive) {
   EXPECT_EQ(PublishResult.load(std::memory_order_acquire), 1);
   EXPECT_TRUE(Compile.published.load(std::memory_order_acquire));
   // 20 queue-consume gaps + 20 real ORC compile gaps + one post-publish gap.
-  EXPECT_EQ(Delay.throttleCalls.load(), 41u);
+  EXPECT_EQ(Delay.throttleCalls.load(), RealCompileStressThrottleCalls);
   EXPECT_GE(static_cast<uint64_t>(Elapsed),
             Delay.totalThrottleMilliseconds.load());
   EXPECT_GT(Heartbeats.load(), RealCompileStressFunctions);
@@ -304,8 +403,27 @@ TEST(EJitPgo, RealOrcTwentyFunctionWorkerThrottleKeepsHeartbeatAlive) {
   RecordProperty("worker_wait_calls", Delay.waitCalls.load());
   RecordProperty("worker_throttle_ms", Delay.totalThrottleMilliseconds.load());
   RecordProperty("elapsed_ms", Elapsed);
+  RecordProperty("configured_throttle_calls", RealCompileStressThrottleCalls);
+  RecordProperty("configured_throttle_ms",
+                 RealCompileStressThrottleMilliseconds);
+  RecordProperty("child_timeout_seconds", RealCompileStressChildTimeoutSeconds);
   RecordProperty("heartbeat_count", Heartbeats.load());
   RecordProperty("heartbeat_max_gap_us", MaxHeartbeatGapUs.load());
+#endif
+}
+
+TEST(EJitPgo, RealOrcTwentyFunctionWorkerThrottleTimeoutIsProcessBounded) {
+#if !defined(EJIT_CODE_POOL_BATCHED_PUBLISH)
+  GTEST_SKIP() << "requires EJIT_CODE_POOL_BATCHED_PUBLISH";
+#else
+  std::string Error;
+  bool ExecutionFailed = false;
+  const int RC = executeRealCompileStressChild(
+      /*TimeoutSeconds=*/2, /*ForceHang=*/true, Error, ExecutionFailed);
+  ASSERT_FALSE(ExecutionFailed) << Error;
+  EXPECT_EQ(RC, -2)
+      << "forced child hang must terminate through LLVM's process timeout";
+#endif
 }
 #else
 TEST(EJitPgo, RealOrcTwentyFunctionWorkerThrottleKeepsHeartbeatAlive) {
@@ -1253,6 +1371,219 @@ TEST(EJitPgo, Tier1ToTier2FullCycle) {
     if (EC)
       EXPECT_GT(EC->getCount(), 0u);
   }
+}
+
+// A short-circuit chain with four independent profile edges. Volatile
+// reads keep the guards intact without calls to external test symbols.
+static std::unique_ptr<Module> makeLaneModule(LLVMContext &C) {
+  auto M = std::make_unique<Module>("lanes", C);
+  IRBuilder<> B(C);
+  auto *Ty = FunctionType::get(B.getInt32Ty(),
+                               {B.getInt32Ty(), B.getPtrTy()}, false);
+  auto *F = Function::Create(Ty, Function::ExternalLinkage, "foo", *M);
+  markEJitEntry(*F);
+  auto *Entry = BasicBlock::Create(C, "entry", F);
+  auto *Skip = BasicBlock::Create(C, "skip", F);
+  B.SetInsertPoint(Skip);
+  B.CreateRet(B.getInt32(0));
+  B.SetInsertPoint(Entry);
+  Value *V = F->getArg(0);
+  for (unsigned I = 0; I < 3; ++I) {
+    auto *Read = BasicBlock::Create(C, "read", F);
+    B.CreateCondBr(B.CreateICmpNE(V, B.getInt32(0)), Read, Skip);
+    B.SetInsertPoint(Read);
+    V = B.CreateLoad(B.getInt32Ty(), F->getArg(1), true);
+  }
+  B.CreateRet(V);
+  return M;
+}
+
+TEST(EJitPgo, ShortLeafAvoidsLaneOverhead) {
+  LLVMContext C;
+  auto M = makeFooModule(C);
+  PeriodArrayRegistry Reg;
+  EJitOptimizer Opt(Reg);
+  SpecializationContext SC;
+  SC.fnName = "foo";
+  SC.tier = CompileTier::Instrumented;
+  PgoCounterLayout Layout;
+  SC.counterLayout = &Layout;
+  Opt.runPipeline(*M, SC);
+  EXPECT_EQ(Layout.lanes, 0u);
+  EXPECT_EQ(M->getNamedValue(PgoCounterLayout::Symbol), nullptr);
+  EXPECT_NE(M->getGlobalVariable("__profc_foo"), nullptr);
+}
+
+TEST(EJitPgo, ShardedCountersKeepTheProfileSchemaAndFallback) {
+  LLVMContext C;
+  auto M = makeLaneModule(C);
+  auto Plain = CloneModule(*M);
+  PeriodArrayRegistry Reg;
+  EJitOptimizer Opt(Reg);
+  SpecializationContext SC;
+  SC.fnName = "foo";
+  SC.tier = CompileTier::Instrumented;
+  Opt.runPipeline(*Plain, SC);
+  PgoCounterLayout Layout;
+  SC.counterLayout = &Layout;
+  Opt.runPipeline(*M, SC);
+  ASSERT_FALSE(verifyModule(*M, &errs()));
+  ASSERT_NE(M->getGlobalVariable(PgoCounterLayout::Symbol), nullptr);
+  ASSERT_GE(Layout.lanes, 2u);
+  EXPECT_LE(Layout.strideWords * Layout.lanes * 8, 16384u);
+  EXPECT_EQ(Layout.strideWords % 8, 0u);
+  uint64_t Hash = 0, PlainHash = 0;
+  uint32_t Count = 0, PlainCount = 0;
+  ASSERT_TRUE(readCounterInfo(*M, "foo", Hash, Count));
+  ASSERT_TRUE(readCounterInfo(*Plain, "foo", PlainHash, PlainCount));
+  EXPECT_EQ(Hash, PlainHash);
+  EXPECT_EQ(Count, PlainCount);
+  unsigned Claims = 0, Fallbacks = 0, Updates = 0, Releases = 0;
+  for (auto &BB : *M->getFunction("foo"))
+    for (auto &I : BB) {
+      Claims += isa<AtomicCmpXchgInst>(I);
+      Fallbacks += isa<AtomicRMWInst>(I);
+      if (auto *S = dyn_cast<StoreInst>(&I)) {
+        Updates += S->getOrdering() == AtomicOrdering::Monotonic;
+        Releases += S->getOrdering() == AtomicOrdering::Release;
+      }
+    }
+  EXPECT_EQ(Claims, 1u);
+  EXPECT_GE(Updates, 2u);
+  EXPECT_EQ(Updates, Fallbacks);
+  EXPECT_GT(Releases, 0u);
+}
+
+#ifndef EJIT_SRE_SHARED_TASKPOOL_PLATFORM
+TEST(EJitPgo, ShardedCountersRunOnAliasingCoresAndMergeExactlyOnce) {
+  LLVMContext C;
+  auto Module = makeLaneModule(C);
+  auto &M = *Module;
+  std::string BC;
+  raw_string_ostream OS(BC);
+  WriteBitcodeToFile(M, OS);
+  EJitRuntimeState State;
+  Config Cfg;
+  auto E = EJitOrcEngine::Create(Cfg, State.getRegistry(), State);
+  ASSERT_TRUE(bool(E)) << toString(E.takeError());
+  PgoCounterLayout Layout;
+  SpecializationContext SC;
+  SC.fnName = "foo";
+  SC.cacheKey = 1;
+  SC.tier = CompileTier::Instrumented;
+  SC.counterLayout = &Layout;
+  (*E)->setActiveContext(&SC);
+  ASSERT_FALSE(errorToBool((*E)->loadBitcodeModule(BC, 1, "foo")));
+  auto Lookup = [&](const char *Name) -> uintptr_t {
+    auto Addr = (*E)->lookup(1, Name);
+    if (!Addr) {
+      ADD_FAILURE() << toString(Addr.takeError());
+      return 0;
+    }
+    return reinterpret_cast<uintptr_t>(*Addr);
+  };
+  auto Fn = reinterpret_cast<int (*)(int, int *)>(Lookup("foo"));
+  ASSERT_NE(Fn, nullptr);
+  ASSERT_GE(Layout.lanes, 2u);
+  auto Base = Lookup(PgoCounterLayout::Symbol);
+  ASSERT_NE(Base, 0u);
+  auto Shards = Layout.slice(Base, "__profc_foo");
+  ASSERT_NE(Shards.first, 0u);
+  PgoCounterRef Ref{"foo", Lookup("__profc_foo"), Lookup("__profd_foo"), Shards};
+  ASSERT_NE(Ref.profcAddr, 0u);
+  ASSERT_NE(Ref.profdAddr, 0u);
+  const auto Count = *reinterpret_cast<uint32_t *>(Ref.profdAddr + 48);
+  ASSERT_EQ(Count, 4u);
+  auto *Lock = reinterpret_cast<uint64_t *>(Base);
+  auto *Fallback = reinterpret_cast<uint64_t *>(Ref.profcAddr);
+  EJitCoreId::setCurrentForTest(0);
+  int Input = 17;
+  // Simulate an interrupted writer: the nested call must not clear its lock.
+  *Lock = 1;
+  EXPECT_EQ(Fn(1, &Input), 17);
+  EXPECT_EQ(*Lock, 1u);
+  std::vector<uint64_t> ReadDelta(Fallback, Fallback + Count);
+  EXPECT_EQ(Fn(0, &Input), 0);
+  std::vector<uint64_t> SkipDelta(Count);
+  for (unsigned I = 0; I < Count; ++I)
+    SkipDelta[I] = Fallback[I] - ReadDelta[I];
+  EXPECT_NE(ReadDelta, SkipDelta);
+  EXPECT_EQ(*Lock, 1u);
+  *Lock = 0;
+  std::atomic<unsigned> Bad{0};
+  auto Run = [&](unsigned Core, int Cond) {
+    EJitCoreId::setCurrentForTest(Core);
+    for (unsigned I = 0; I != 4096; ++I)
+      if (Fn(Cond, &Input) != (Cond ? 17 : 0))
+        ++Bad;
+    EJitCoreId::resetForTest();
+  };
+  std::thread A(Run, 0, 1), BThread(Run, Layout.lanes, 0), D(Run, 1, 0);
+  A.join();
+  BThread.join();
+  D.join();
+  EJitCoreId::resetForTest();
+  EXPECT_EQ(Bad.load(), 0u);
+  EXPECT_EQ(Lock[0], 0u);
+  EXPECT_EQ(Lock[Layout.strideWords], 0u);
+  uint64_t ShardHits = 0;
+  for (unsigned I = 0; I < Count; ++I)
+    ShardHits += Shards.sum(I);
+  EXPECT_GT(ShardHits, 0u);
+  for (int Retry = 0; Retry < 2; ++Retry) {
+    auto Buf = synthesizeProfileBuffer({Ref});
+    auto Reader = IndexedInstrProfReader::create(
+        MemoryBuffer::getMemBuffer(Buf, "lanes.prof", false));
+    ASSERT_TRUE(bool(Reader)) << toString(Reader.takeError());
+    auto Rec = (*Reader)->getInstrProfRecord(
+        "foo", *reinterpret_cast<uint64_t *>(Ref.profdAddr + 8));
+    ASSERT_TRUE(bool(Rec)) << toString(Rec.takeError());
+    // Compare against each arm of the original atomic instrumentation.
+    // LLVM's spanning tree may count an entry instead of the opposite arm.
+    ASSERT_EQ(Rec->Counts.size(), Count);
+    for (unsigned I = 0; I < Count; ++I)
+      EXPECT_EQ(Rec->Counts[I], 4097 * ReadDelta[I] + 8193 * SkipDelta[I]);
+    if (!Retry) {
+      PeriodArrayRegistry Reg;
+      EJitOptimizer Opt(Reg);
+      SpecializationContext Use;
+      Use.fnName = "foo";
+      Use.tier = CompileTier::PGOUse;
+      Use.profileData = Buf;
+      Opt.runPipeline(M, Use);
+      ASSERT_FALSE(verifyModule(M, &errs()));
+      ASSERT_TRUE(M.getFunction("foo")->getEntryCount().has_value());
+      EXPECT_EQ(M.getFunction("foo")->getEntryCount()->getCount(), 12290u);
+      EXPECT_EQ(M.getNamedValue(PgoCounterLayout::Symbol), nullptr);
+    }
+  }
+}
+#endif
+
+TEST(EJitPgo, Tier1OnlyEmitsEnabledValueCallbacks) {
+  LLVMContext C;
+  Module M("indirect", C);
+  IRBuilder<> B(C);
+  auto *Ty = FunctionType::get(B.getInt32Ty(), {B.getPtrTy()}, false);
+  auto *F = Function::Create(Ty, Function::ExternalLinkage, "foo", M);
+  markEJitEntry(*F);
+  B.SetInsertPoint(BasicBlock::Create(C, "entry", F));
+  B.CreateRet(B.CreateCall(FunctionType::get(B.getInt32Ty(), false), F->getArg(0)));
+  PeriodArrayRegistry Reg;
+  EJitOptimizer Opt(Reg);
+  SpecializationContext SC;
+  SC.fnName = "foo";
+  SC.tier = CompileTier::Instrumented;
+  Opt.runPipeline(M, SC);
+  ASSERT_FALSE(verifyModule(M, &errs()));
+  auto *Hook = M.getFunction("__llvm_profile_instrument_target");
+#ifdef EJIT_SRE_PGO_VALUE_PROFILE
+  ASSERT_NE(Hook, nullptr);
+  EXPECT_FALSE(Hook->use_empty());
+#else
+  EXPECT_TRUE(!Hook || Hook->use_empty());
+#endif
+  EXPECT_NE(M.getGlobalVariable("__profc_foo"), nullptr);
 }
 
 // PGO (§5): shared Tier-1 machine code runs on multiple cores concurrently, so

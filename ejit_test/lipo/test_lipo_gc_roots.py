@@ -14,12 +14,32 @@ from types import SimpleNamespace
 
 SCRIPT = Path(__file__).with_name("lipo.py")
 OPTIONAL_APIS = (
+    "ejit_register_version_policy",
+    "ejit_print_version_policies",
+    "ejit_init_pgo_preserved",
+    "ejit_version_hash_enable",
+    "ejit_print_version_hashes",
+    "ejit_print_version_hash_summary",
+    "ejit_fold_snapshot_config",
+    "ejit_fold_snapshot_reset",
+    "ejit_print_fold_snapshot_summary",
+    "ejit_print_fold_snapshot_diff",
+    "ejit_print_fold_snapshot_values",
+    "ejit_version_hash_reset",
     "ejit_dump_func",
     "ejit_print_dumped",
     "ejit_print_dumped_module",
+    "ejit_dump_func_ir",
+    "ejit_dump_func_asm",
+    "dump_all_ir",
+    "dump_all_asm",
     "ejit_print_period_const_ranking",
     "ejit_print_mayconst_ranking",
     "ejit_vp_get_stats",
+    "ejit_reuse_diag_print",
+    "ejit_reuse_diag_print_summary",
+    "ejit_reuse_diag_config",
+    "ejit_reuse_diag_reset",
 )
 RETIRED_APIS = (
     "ejit_compile_or_get",
@@ -132,7 +152,7 @@ def main():
     clang = find_tool("clang")
     ar = find_tool("llvm-ar", "ar")
     nm = find_tool("llvm-nm", "nm")
-    ld = find_tool("ld.lld")
+    ld = find_tool("ld.lld", "ld.lld-18", "ld.lld-17")
     lipo = load_lipo()
     with tempfile.TemporaryDirectory(prefix="ejit-lipo-roots-") as directory:
         root = Path(directory)
@@ -166,6 +186,9 @@ def main():
                 raise AssertionError("mandatory ejit_init root was discarded")
             if set(OPTIONAL_APIS) & minimal_symbols:
                 raise AssertionError("lipo fabricated missing optional symbols")
+            undefined = run([nm, "-u", output]).stdout
+            if any(symbol in undefined for symbol in OPTIONAL_APIS):
+                raise AssertionError("missing optional API introduced an undefined symbol")
 
     print("lipo GC-root regression: PASS")
 

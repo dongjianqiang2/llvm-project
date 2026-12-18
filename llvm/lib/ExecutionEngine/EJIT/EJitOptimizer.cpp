@@ -1,19 +1,28 @@
 //===-- EJitOptimizer.cpp - JIT Optimization Pipeline ---------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
 #include "llvm/ExecutionEngine/EJIT/EJitBranchProfile.h"
 #include "llvm/ADT/DenseSet.h"
 #endif
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
+#include "llvm/ExecutionEngine/EJIT/EJitSharedPlatform.h"
+#include "llvm/ExecutionEngine/EJIT/EJitPreparedCode.h"
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
+#include "llvm/ExecutionEngine/EJIT/EJitPreservedFieldPass.h"
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
 #include "llvm/ExecutionEngine/EJIT/EJitValueProfile.h"
 #endif
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -21,12 +30,13 @@
 // The post-specialization cleanup is the real LLVM -O2 function-simplification
 // pipeline (PassBuilder::buildFunctionSimplificationPipeline); only the light
 // cleanupFPM_ and the LowerExpect prefix are hand-added below.
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/VirtualFileSystem.h"
-#include "llvm/Transforms/IPO/Inliner.h"
 #include "llvm/Transforms/EmbeddedJIT/EJitFreeDim.h"
-#include "llvm/ADT/ScopeExit.h"
+#include "llvm/Transforms/IPO/FunctionAttrs.h"
+#include "llvm/Transforms/IPO/Inliner.h"
 #include "llvm/Transforms/IPO/SCCP.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Instrumentation/InstrProfiling.h"
@@ -40,8 +50,10 @@
 #include "llvm/Transforms/Scalar/SCCP.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
 #include "llvm/Transforms/Vectorize/SLPVectorizer.h"
 #include <limits>
@@ -51,6 +63,142 @@ using namespace llvm;
 using namespace llvm::ejit;
 
 #define DEBUG_TYPE "ejit-optimizer"
+
+namespace {
+// Only rewrite increments of the instrumentation arrays, after schema capture.
+// The T2 Use pipeline must see the original CFG, not the lane-selection CFG.
+struct LaneIncrement {
+  AtomicRMWInst *add;
+  uint32_t offset;
+};
+
+static void shardTier1Counters(Module &M, PgoCounterLayout &Layout) {
+  Layout = {};
+  if (M.getNamedValue(PgoCounterLayout::Symbol))
+    return;
+
+  constexpr uint32_t MaxWords = 2048; // at most 16 KiB per instrumented module
+  DenseMap<GlobalVariable *, uint32_t> Offsets;
+  uint32_t Words = 1; // exclusive writer flag
+  for (GlobalVariable &G : M.globals()) {
+    bool IsCounter = G.getName().starts_with("__profc_");
+#if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
+    IsCounter |= G.getName() == EJitStructFieldPass::PeriodConstCounterName;
+#endif
+    auto *Ty = dyn_cast<ArrayType>(G.getValueType());
+    if (!IsCounter || !Ty || !Ty->getElementType()->isIntegerTy(64) ||
+        !G.hasInitializer() || !G.getInitializer()->isNullValue() ||
+        !Ty->getNumElements() || Ty->getNumElements() > MaxWords / 2 - Words)
+      continue;
+    Offsets[&G] = Words;
+    Words += Ty->getNumElements();
+  }
+  if (Offsets.empty())
+    return;
+
+  GlobalVariable *Storage = nullptr;
+  auto &C = M.getContext();
+  auto *I64 = Type::getInt64Ty(C);
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.hasFnAttribute(Attribute::Naked))
+      continue;
+    SmallVector<LaneIncrement, 16> Adds;
+    SmallVector<ReturnInst *, 4> Returns;
+    bool Unsafe = false;
+    for (Instruction &I : instructions(F)) {
+      if (auto *Ret = dyn_cast<ReturnInst>(&I))
+        Returns.push_back(Ret);
+      if (auto *Call = dyn_cast<CallBase>(&I))
+        Unsafe |= Call->isMustTailCall() || Call->hasFnAttr(Attribute::ReturnsTwice);
+      Unsafe |= I.isEHPad();
+      auto *Add = dyn_cast<AtomicRMWInst>(&I);
+      if (!Add || !Add->use_empty() || Add->isVolatile() ||
+          Add->getOperation() != AtomicRMWInst::Add ||
+          Add->getOrdering() != AtomicOrdering::Monotonic ||
+          Add->getType() != I64)
+        continue;
+      int64_t Bytes = 0;
+      auto *GV = dyn_cast<GlobalVariable>(GetPointerBaseWithConstantOffset(
+          Add->getPointerOperand(), Bytes, M.getDataLayout()));
+      if (!GV || !Offsets.count(GV) || Bytes < 0 || Bytes % 8 ||
+          uint64_t(Bytes / 8) >= cast<ArrayType>(GV->getValueType())->getNumElements())
+        continue;
+      Adds.push_back({Add, Offsets.lookup(GV) + uint32_t(Bytes / 8)});
+    }
+    // A one-branch leaf often only executes one increment. Avoid paying
+    // the claim/release cost there, but keep even small hot loops eligible.
+    if (Unsafe || Returns.empty() || Adds.size() < 2)
+      continue;
+    if (Adds.size() < 4) {
+      SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 2> Edges;
+      FindFunctionBackedges(F, Edges);
+      if (Edges.empty())
+        continue;
+    }
+
+    if (!Storage) {
+      Layout.strideWords = alignTo(Words, 8u);
+      Layout.lanes = 8;
+      while (Layout.lanes * Layout.strideWords > MaxWords)
+        Layout.lanes /= 2;
+      for (auto &G : M.globals())
+        if (uint32_t Offset = Offsets.lookup(&G))
+          Layout.offsets.emplace_back(G.getName().str(), Offset);
+      auto *Ty = ArrayType::get(I64, Layout.strideWords * Layout.lanes);
+      Storage = new GlobalVariable(M, Ty, false, GlobalValue::ExternalLinkage,
+                                   ConstantAggregateZero::get(Ty),
+                                   PgoCounterLayout::Symbol);
+      Storage->setAlignment(Align(64));
+    }
+
+    IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
+#ifdef EJIT_SRE_SHARED_TASKPOOL_PLATFORM
+    // Like the per-core L0, the SRE core hint lives at a fixed private VA.
+    // There is no runtime callback at a counter site or at function entry.
+    auto *Hint = ConstantExpr::getIntToPtr(
+        B.getInt64(reinterpret_cast<uintptr_t>(&EJitCoreId::profileCore)),
+        B.getPtrTy());
+    auto *Core = B.CreateLoad(B.getInt32Ty(), Hint);
+    Core->setAtomic(AtomicOrdering::Monotonic);
+#else
+    // The host simulator injects the core ID via thread-local storage.
+    auto *Reader = ConstantExpr::getIntToPtr(
+        B.getInt64(reinterpret_cast<uintptr_t>(&EJitCoreId::current)),
+        B.getPtrTy());
+    auto *Core = B.CreateCall(FunctionType::get(B.getInt32Ty(), false), Reader);
+#endif
+    Value *Lane = B.CreateAnd(Core, Layout.lanes - 1);
+    Value *Row = B.CreateInBoundsGEP(
+        I64, Storage, B.CreateMul(Lane, B.getInt32(Layout.strideWords)));
+    // One non-blocking attempt per invocation, not one RMW per edge. Nested
+    // calls, interrupts and aliasing core IDs take the original shared path.
+    auto *Claim = B.CreateAtomicCmpXchg(Row, B.getInt64(0), B.getInt64(1),
+                                       Align(8), AtomicOrdering::Acquire,
+                                       AtomicOrdering::Monotonic);
+    Claim->setWeak(true);
+    Value *Owned = B.CreateExtractValue(Claim, 1, "ejit.lane.owned");
+    auto *Weights = MDBuilder(C).createBranchWeights(1000, 1);
+    for (auto [Add, Offset] : Adds) {
+      Instruction *Fast, *Fallback;
+      SplitBlockAndInsertIfThenElse(Owned, Add, &Fast, &Fallback, Weights);
+      Add->moveBefore(*Fallback->getParent(), Fallback->getIterator());
+      IRBuilder<> IB(Fast);
+      Value *Ptr = IB.CreateInBoundsGEP(I64, Row, IB.getInt64(Offset));
+      // Only one writer. Relaxed loads/stores still permit a concurrent
+      // worker snapshot, but lower to ordinary LDR/STR on AArch64.
+      auto *Old = IB.CreateLoad(I64, Ptr);
+      Old->setAtomic(AtomicOrdering::Monotonic);
+      IB.CreateStore(IB.CreateAdd(Old, Add->getValOperand()), Ptr)
+          ->setAtomic(AtomicOrdering::Monotonic);
+    }
+    for (auto *Ret : Returns) {
+      auto *Release = SplitBlockAndInsertIfThen(Owned, Ret, false, Weights);
+      IRBuilder<> IB(Release);
+      IB.CreateStore(IB.getInt64(0), Row)->setAtomic(AtomicOrdering::Release);
+    }
+  }
+}
+} // namespace
 
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
 static std::vector<EJitPeriodConstLoadSite>
@@ -76,11 +224,22 @@ static bool periodConstSitesCorrespond(const EJitPeriodConstLoadSite &L,
 }
 #endif
 
+namespace {
+#ifdef EJIT_EXPERIMENTAL_PRESERVED_DIMS
+constexpr bool DefaultPreservedDimensions = true;
+#else
+constexpr bool DefaultPreservedDimensions = false;
+#endif
+} // namespace
+
 EJitOptimizer::EJitOptimizer(PeriodArrayRegistry &reg, TargetMachine *TM)
-    : registry_(reg) {
-  // The function-simplification pipeline queries more than the analyses
-  // referenced directly by EJIT. Register the full LLVM analysis set and
-  // wire its proxies before constructing the per-tier pass managers.
+    : EJitOptimizer(reg, DefaultPreservedDimensions, TM) {}
+
+EJitOptimizer::EJitOptimizer(PeriodArrayRegistry &reg, bool PreserveDimensions,
+                             TargetMachine *TM)
+    : registry_(reg), preserveDimensions_(PreserveDimensions) {
+  // Register the full LLVM analysis set and its proxies before constructing
+  // the per-tier pass managers.
   PassBuilder PB(TM);
   PB.registerFunctionAnalyses(FAM_);
   PB.registerLoopAnalyses(LAM_);
@@ -138,16 +297,17 @@ EJitOptimizer::EJitOptimizer(PeriodArrayRegistry &reg, TargetMachine *TM)
 }
 
 void EJitOptimizer::clearAnalyses() {
+  MAM_.clear();
+  CGAM_.clear();
   FAM_.clear();
   LAM_.clear();
-  CGAM_.clear();
-  MAM_.clear();
 }
 
 // Only cache the entry's resolved runtime views. The pass must rediscover
 // arguments, calls, globals and local witnesses in each new IR snapshot.
 static SmallVector<EJitBoundPointerView, kEJitMaxBoundPointers>
-resolveBoundViews(const Module &M, const SpecializationContext &ctx) {
+resolveBoundViews(const Module &M, const SpecializationContext &ctx,
+                  bool PreserveDimensions) {
   auto Views = ctx.boundPointers;
   if (Views.empty())
     return Views;
@@ -167,6 +327,9 @@ resolveBoundViews(const Module &M, const SpecializationContext &ctx) {
         Periods.try_emplace(Index->getZExtValue(), Period->getString());
     }
   for (auto &View : Views) {
+    if (PreserveDimensions &&
+        View.periodInstance != std::numeric_limits<uint32_t>::max())
+      continue;
     StringRef Period = Periods.lookup(View.argIndex);
     for (const auto &Dim : ctx.dimensions)
       if (Dim.periodName == Period) {
@@ -177,7 +340,79 @@ resolveBoundViews(const Module &M, const SpecializationContext &ctx) {
   return Views;
 }
 
+// The selected entry is exported and explicitly looked up by ORC. Retention
+// lists are not incoming execution contexts for that entry. Remove only those
+// references, then prune bounded, trivially dead internal caller chains. Keep
+// live calls, address escapes, recursion and retained helpers intact: the
+// preserved pass must still reject a non-closed entry in those cases.
+static void preparePreservedEntryReferences(Module &M, StringRef EntryName) {
+  Function *Root = M.getFunction(EntryName);
+  if (!Root || Root->isDeclaration() || !Root->hasExternalLinkage() ||
+      !hasMDStringEntry(Root->getMetadata(MD_EJIT_METADATA), TAG_EJIT_ENTRY))
+    return;
+
+  removeFromUsedLists(
+      M, [Root](Constant *C) { return C->stripPointerCasts() == Root; });
+  Root->removeDeadConstantUsers();
+  if (Root->use_empty())
+    return;
+
+  // Walk only the entry's incoming instruction users, not unrelated dead
+  // functions or registered objects. Constant/alias escapes stay conservative.
+  SmallVector<Function *, 16> Callers{Root};
+  unsigned RemainingUses = 16384;
+  for (unsigned I = 0; I < Callers.size() && Callers.size() != 128; ++I)
+    for (User *U : Callers[I]->users()) {
+      if (!RemainingUses--)
+        return;
+      auto *Inst = dyn_cast<Instruction>(U);
+      if (!Inst || is_contained(Callers, Inst->getFunction()))
+        continue;
+      Callers.push_back(Inst->getFunction());
+      if (Callers.size() == 128)
+        break;
+    }
+
+  unsigned Removed = 0;
+  for (unsigned Round = 0; Round != 8 && Removed != 128; ++Round) {
+    bool Changed = false;
+    for (Function *&F : reverse(Callers)) {
+      if (!F || F == Root || !F->hasLocalLinkage() || F->hasComdat() ||
+          hasMDStringEntry(F->getMetadata(MD_EJIT_METADATA), TAG_EJIT_ENTRY))
+        continue;
+      F->removeDeadConstantUsers();
+      if (!F->use_empty())
+        continue;
+      F->eraseFromParent();
+      F = nullptr;
+      Changed = true;
+      if (++Removed == 128)
+        break;
+    }
+    Root->removeDeadConstantUsers();
+    if (!Changed || Root->use_empty())
+      break;
+  }
+  EJIT_DIAG_VERBOSE(
+      "preserved entry references func=%s dead_functions=%u closed=%u",
+      Root->getName().str().c_str(), Removed,
+      static_cast<unsigned>(Root->use_empty()));
+}
+
 void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
+  if (preserveDimensions_) {
+    clearAnalyses();
+    preparePreservedEntryReferences(M, ctx.fnName);
+  }
+  ctx.foldSnapshot = beginFoldSnapshot(M, ctx);
+  auto FinishSnapshot = make_scope_exit([&] {
+    if (ctx.foldSnapshot) {
+      finishFoldSnapshot(M);
+      ctx.foldSnapshot->firstSite.clear();
+      ctx.foldSnapshot->firstSite.rehash(0);
+      ctx.foldSnapshot->finishCapture();
+    }
+  });
   // All tier exits, including temporary PGO Gen and audit-only Baseline, must
   // return executable IR with real runtime inputs and no private marker.
   auto LowerFreeDims = make_scope_exit([&] {
@@ -188,6 +423,10 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
     // including unmarked modules and rejected-boundary fallback paths.
     clearAnalyses();
   });
+  if (ctx.candidateCapture) {
+    EJitStructFieldPass::tagFrozenSites(M);
+    ctx.candidateCapture->frozen.captured = true;
+  }
   EJIT_DIAG_VERBOSE("pipeline begin func=%s key=0x%016lx opt=%d dims=%zu "
                     "tier=%d module=%s",
                     ctx.fnName.c_str(), ctx.cacheKey,
@@ -237,9 +476,9 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
   }
 #endif
 
-  // Phase 1 - specialize (common to all tiers): turn the period index and
-  // every period_const field into a compile-time constant.
-  const auto BoundViews = resolveBoundViews(M, ctx);
+  // Phase 1 is common to Gen/Use. In preserved mode, period values exist
+  // only in the load evaluator; the real arguments remain in executable IR.
+  const auto BoundViews = resolveBoundViews(M, ctx, preserveDimensions_);
   applyBoundPointerFacts(M, ctx);
   preReplacePeriodIndices(M, ctx);
   runInstCombine(M);
@@ -297,18 +536,32 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
     // Gen/Use prefix (identical to Tier-2) so the CFG - and thus the PGO
     // hash - matches. No mainFPM_: Tier-1 is temporary, lightly optimized.
     runLightOptPipeline(M);
+    if (ctx.candidateCapture)
+      ctx.candidateCapture->capturePrefix(M);
+    // Provenance has been copied out; do not carry diagnostics into PGO schema
+    // or emitted code. Canonical identity also strips it defensively.
+    for (Function &F : M)
+      for (BasicBlock &BB : F)
+        for (Instruction &I : BB)
+          I.setMetadata(FrozenSiteMD, nullptr);
     ModulePassManager GenMPM;
     GenMPM.addPass(PGOInstrumentationGen(PGOInstrumentationType::FDO));
-    // Tier-1 machine code is SHARED and executed concurrently by multiple cores
-    // (shared taskpool). A plain __profc_* load/add/store would lose counts and
-    // let Tier-2 profile synthesis read a torn value. Lower with atomic counter
-    // updates (InstrProfOptions.Atomic) so each increment is an `atomicrmw add`
-    // (§5). Cost is confined to the temporary Tier-1 build; the final Baseline
-    // / Tier-2 (PGOUse) machine code carries no profiling instrumentation.
+    // Keep atomic lowering as the fallback for unsharded or contended sites.
     InstrProfOptions InstrProfOpts;
     InstrProfOpts.Atomic = true;
     GenMPM.addPass(InstrProfilingLoweringPass(InstrProfOpts));
     GenMPM.run(M, MAM_);
+#ifndef EJIT_SRE_PGO_VALUE_PROFILE
+    // Keep LLVM's original __profd_ inventory for Gen/Use matching, but
+    // do not call the no-op value collector on every indirect call/memop.
+    for (StringRef Name : {"__llvm_profile_instrument_target",
+                           "__llvm_profile_instrument_memop"})
+      if (auto *Hook = M.getFunction(Name); Hook && Hook->isDeclaration())
+        for (User *U : make_early_inc_range(Hook->users()))
+          if (auto *Call = dyn_cast<CallInst>(U);
+              Call && Call->getCalledFunction() == Hook && Call->use_empty())
+            Call->eraseFromParent();
+#endif
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
     // Scalar/loop-bound value sites (EJIT_VALUE_PROFILE.md §7.1): discover +
     // instrument AFTER the Gen/Lowering passes (so the CFG carries the same
@@ -322,13 +575,68 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
     if (EnableValueProfile) {
       for (Function &F : M.functions())
         if (!F.isDeclaration())
-          runValueProfileOnFunction(F, FAM_, EJitValueProfileMode::Instrument,
-                                    [this](StringRef name, uint32_t count) {
-                                      recordScalarSiteCount(name, count);
-                                    });
+          runValueProfileOnFunction(
+              F, FAM_, EJitValueProfileMode::Instrument,
+              [this](StringRef name, uint32_t count) {
+                recordScalarSiteCount(name, count);
+              },
+              ctx.samplingSessionId);
     }
 #endif
     captureCounterGlobals(M);
+    if (ctx.counterLayout && !ctx.candidateCapture)
+      shardTier1Counters(M, *ctx.counterLayout);
+    // Complete the candidate only after extracting the schema produced by
+    // this exact prefix. This is still IR-only work; the caller can skip ORC
+    // emission when the result joins an existing representative group.
+    if (ctx.candidateCapture) {
+      std::vector<PgoFunctionSchema> Schema;
+      for (StringRef PgoName : lastCounterNames_) {
+        std::string ProfcName = ("__profc_" + PgoName).str();
+        std::string ProfdName = ("__profd_" + PgoName).str();
+        auto *Profc = M.getGlobalVariable(ProfcName, true);
+        auto *Profd = M.getGlobalVariable(ProfdName, true);
+        auto *Counters = Profc ? dyn_cast<ArrayType>(Profc->getValueType())
+                               : nullptr;
+        auto *Data = Profd
+                         ? dyn_cast_or_null<ConstantStruct>(
+                               Profd->getInitializer())
+                         : nullptr;
+        if (!Counters || !Data || Data->getNumOperands() < 8) {
+          Schema.clear();
+          break;
+        }
+        auto *NameHash = dyn_cast<ConstantInt>(Data->getOperand(0));
+        auto *FuncHash = dyn_cast<ConstantInt>(Data->getOperand(1));
+        auto *ValueSites = dyn_cast<Constant>(Data->getOperand(7));
+        auto *IcSites = ValueSites
+                            ? dyn_cast_or_null<ConstantInt>(
+                                  ValueSites->getAggregateElement(0u))
+                            : nullptr;
+        auto *MemSites = ValueSites
+                             ? dyn_cast_or_null<ConstantInt>(
+                                   ValueSites->getAggregateElement(1u))
+                             : nullptr;
+        if (!NameHash || !FuncHash || !IcSites || !MemSites) {
+          Schema.clear();
+          break;
+        }
+        PgoFunctionSchema S;
+        S.pgoName = PgoName.str();
+        S.funcHash = FuncHash->getZExtValue();
+        S.pgoNameHash = NameHash->getZExtValue();
+        S.numCounters = static_cast<uint32_t>(Counters->getNumElements());
+        S.numIcSites = static_cast<uint32_t>(IcSites->getZExtValue());
+        S.numMemSites = static_cast<uint32_t>(MemSites->getZExtValue());
+        for (const EJitVpFunctionInfo &Info : lastVpFunctions_)
+          if (Info.pgoHash == S.pgoNameHash) {
+            S.numScalarSites = Info.numScalarSites;
+            break;
+          }
+        Schema.push_back(std::move(S));
+      }
+      ctx.candidateCapture->complete(Schema);
+    }
     EJIT_DIAG_VERBOSE(
         "pipeline done (Tier-1) func=%s key=0x%016lx counters=%zu",
         ctx.fnName.c_str(), ctx.cacheKey, lastCounterNames_.size());
@@ -838,6 +1146,8 @@ void EJitOptimizer::applyBoundPointerFacts(Module &M,
 
 void EJitOptimizer::preReplacePeriodIndices(Module &M,
                                             const SpecializationContext &ctx) {
+  if (preserveDimensions_)
+    return;
   LLVM_DEBUG(dbgs() << "ejit-optimizer: preReplacePeriodIndices, "
                     << ctx.dimensions.size() << " dim(s)\n");
   for (Function &F : M.functions()) {
@@ -920,16 +1230,29 @@ void EJitOptimizer::runStructFieldPass(
   SmallVector<EJitLocalWitnessPeriod, 4> LocalPeriods;
   for (const auto &Dim : ctx.dimensions)
     LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
-  EJitStructFieldPass structField(registry_, BoundPointers, ctx.fnName, LocalPeriods);
-  structField.initFromModule(M);
-  for (Function &F : M.functions())
-    if (!F.isDeclaration()) {
-      // This pass is invoked directly rather than through a pass manager.
-      // Honor its invalidation result: in particular LastRunTrackingAnalysis
-      // must not tell the next InstCombine that no IR changed since its run.
-      PreservedAnalyses PA = structField.run(F, FAM_);
-      FAM_.invalidate(F, PA);
-    }
+  auto Run = [&](auto &Pass) {
+    Pass.valueCapture = ctx.foldSnapshot.get();
+    if (ctx.candidateCapture)
+      Pass.frozenCapture = &ctx.candidateCapture->frozen;
+    Pass.initFromModule(M);
+    for (Function &F : M.functions())
+      if (!F.isDeclaration()) {
+        // This pass is invoked directly rather than through a pass manager.
+        // Honor its invalidation result: in particular LastRunTrackingAnalysis
+        // must not tell the next InstCombine that no IR changed since its run.
+        PreservedAnalyses PA = Pass.run(F, FAM_);
+        FAM_.invalidate(F, PA);
+      }
+  };
+  if (preserveDimensions_) {
+    EJitPreservedFieldPass Pass(registry_, BoundPointers, ctx.fnName, LocalPeriods);
+    Pass.setPreservedDimensions(ctx);
+    Run(Pass);
+    clearAnalyses();
+  } else {
+    EJitStructFieldPass Pass(registry_, BoundPointers, ctx.fnName, LocalPeriods);
+    Run(Pass);
+  }
 }
 
 FunctionPassManager &
@@ -977,4 +1300,39 @@ void EJitOptimizer::runOptimizationPipeline(
           M.getTargetTriple().isAArch64())
         vectorFPM_.run(F, FAM_);
     }
+  if (preserveDimensions_) {
+    SmallVector<EJitLocalWitnessPeriod, 4> LocalPeriods;
+    for (const auto &Dim : ctx.dimensions)
+      LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
+    EJitPreservedFieldPass FinalRoots(registry_, BoundViews, ctx.fnName,
+                                      LocalPeriods);
+    FinalRoots.setPreservedDimensions(ctx);
+    FinalRoots.valueCapture = ctx.foldSnapshot.get();
+    if (ctx.candidateCapture)
+      FinalRoots.frozenCapture = &ctx.candidateCapture->frozen;
+    FinalRoots.initFromModule(M);
+    // No EJIT field folding after this point: an absolute root must not let a
+    // rejected field borrow another registration's authorization.
+    if (FinalRoots.materializeStablePointerRoots(M)) {
+      clearAnalyses();
+      for (Function &F : M)
+        if (!F.isDeclaration())
+          cleanupFPM_.run(F, FAM_);
+    }
+  }
+  // Field folding can make a retained accessor's result unused. Let LLVM
+  // prove its effects before deleting the call; noinline is not a reason to
+  // execute a pure, unused call, and impure/non-returning calls must survive.
+  if (llvm::any_of(M, [](const Function &F) {
+        return !F.isDeclaration() && F.hasLocalLinkage() && !F.use_empty();
+      })) {
+    clearAnalyses();
+    ModulePassManager Attributes;
+    Attributes.addPass(createModuleToPostOrderCGSCCPassAdaptor(
+        PostOrderFunctionAttrsPass()));
+    Attributes.run(M, MAM_);
+    for (Function &F : M)
+      if (!F.isDeclaration())
+        cleanupFPM_.run(F, FAM_);
+  }
 }

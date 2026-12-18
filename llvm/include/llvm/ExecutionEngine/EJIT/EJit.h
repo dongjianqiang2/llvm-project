@@ -64,11 +64,17 @@ public:
 
   // Configuration
   CompileMode getCompileMode() const { return config_.compileMode; }
+  bool preservesDimensions() const { return config_.preserveDimensions; }
+  bool usesRepresentativeSharing() const {
+    return config_.enableRepresentativeSharing;
+  }
   void setOptimizationLevel(OptimizationLevel level);
   OptimizationLevel getOptimizationLevel() const;
 
   /// Register a user-defined external symbol for JIT resolution.
   /// Required for bare-metal where dlsym is unavailable.
+  /// In a taskpool build this is accepted only before registration freezes;
+  /// post-init calls are rejected without mutating the worker's map.
   void registerSymbol(const std::string &name, void *addr);
 
   /// Manual registration of bitcode / period arrays / static vars.
@@ -80,6 +86,7 @@ public:
   /// ejit_init) so the running worker never races a registry write.
   bool registerBitcode(const std::string &funcName, const uint8_t *data,
                        size_t size);
+  bool registerVersionPolicy(const std::string &funcName, uint32_t policy);
   bool registerPeriodArray(const std::string &periodName,
                            const std::string &varName, void *baseAddr,
                            uint64_t arraySize);
@@ -109,6 +116,11 @@ public:
   EJitSharedTaskPool *sharedTaskPool();
   const EJitSharedTaskPool *sharedTaskPool() const;
 
+  /// Access the compile driver (for the C ABI's read-only diagnostics entry
+  /// points). May be null if the driver was not constructed.
+  EJitCompileDriver *compileDriver() { return compileDriver_.get(); }
+  const EJitCompileDriver *compileDriver() const { return compileDriver_.get(); }
+
   /// Access the module loader (for funcIndex → funcName resolution in
   /// diagnostics). Always constructed; valid for the lifetime of the instance.
   EJitModuleLoader &moduleLoader() { return *moduleLoader_; }
@@ -116,6 +128,11 @@ public:
   /// Print the registered registry (bitcodes, period arrays, static vars) and
   /// funcIndex/lifecycle counts through EJIT_DIAG. For ejit_print_registry().
   void printRegistry() const;
+
+  /// Print the compile-time multi-version list (traditional-policy entries
+  /// only, name order) through EJIT_DIAG, 20 throttle ticks per line. For
+  /// ejit_print_version_policies().
+  void printVersionPolicies() const;
 
   /// Print the !ejit.metadata parsed from \p funcName's registered bitcode
   /// (ejit_entry marker, period_arr_ind slots, period arrays, period_const field

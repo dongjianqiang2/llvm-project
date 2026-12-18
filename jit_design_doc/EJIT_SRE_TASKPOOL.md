@@ -1099,7 +1099,8 @@ ejit_taskpool_release_read(...)
 typedef struct {
     uint64_t cacheHits, asyncCompiles, asyncEnqueues;
     uint64_t alreadyPending, queueFull;
-    uint64_t compileFailed, publishFailed, instanceDisabled;
+    uint64_t compileFailed, publishFailed;
+    uint64_t instanceDisabled, instanceDisabledPreActivate; // ABI 保留，恒为 0
     uint32_t readyEntries, pendingEntries, queueApproxSize;
     uint32_t reserved;
 } ejit_taskpool_stats_t;

@@ -356,7 +356,10 @@ def doit_gc_merge(args):
     # Optional roots are retained only when the input runtime defines them, so
     # taskpool-OFF archives do not acquire unresolved taskpool symbols.
     ejit_api = [
-        "ejit_init", "ejit_init_pgo", "ejit_shutdown", "ejit_activate", "ejit_deactivate",
+        "ejit_init", "ejit_init_pgo", "ejit_init_representative",
+        "ejit_pgo_set_sample_interval",
+        "ejit_representative_get_stats", "ejit_representative_deactivate_begin",
+        "ejit_representative_borrow_status", "ejit_shutdown", "ejit_activate", "ejit_deactivate",
         "ejit_activate_all", "ejit_deactivate_all", "ejit_is_active",
         "ejit_get_stats",
         "ejit_register_symbol", "ejit_register_bitcode",
@@ -375,6 +378,14 @@ def doit_gc_merge(args):
         "ejit_print_version",
     ]
     optional_api = [
+        "ejit_register_version_policy",
+        "ejit_print_version_policies",
+        "ejit_init_pgo_preserved", "ejit_version_hash_enable",
+        "ejit_print_version_hashes", "ejit_version_hash_reset",
+        "ejit_print_version_hash_summary",
+        "ejit_fold_snapshot_config", "ejit_fold_snapshot_reset",
+        "ejit_print_fold_snapshot_summary", "ejit_print_fold_snapshot_diff",
+        "ejit_print_fold_snapshot_values",
         "ejit_register_lifecycle", "ejit_register_funcindex",
         "ejit_taskpool_compile_or_get", "ejit_taskpool_compile_or_get_bound",
         "ejit_taskpool_compile_or_get_bound_v",
@@ -384,8 +395,11 @@ def doit_gc_merge(args):
         "ejit_taskpool_get_stats", "ejit_taskpool_print_stats", "ejit_taskpool_get_worker_core",
         "ejit_taskpool_print_compiled", "ejit_dump_func", "ejit_print_dumped",
         "ejit_print_dumped_module",
+        "ejit_dump_func_ir", "ejit_dump_func_asm", "dump_all_ir", "dump_all_asm",
         "ejit_print_period_const_ranking", "ejit_print_mayconst_ranking",
         "ejit_vp_get_stats",
+        "ejit_reuse_diag_print", "ejit_reuse_diag_config", "ejit_reuse_diag_reset",
+        "ejit_reuse_diag_print_summary",
         # Inline-cache: ejit_register_icache_slot is called from
         # ejit_auto_register (AOT) when -ejit-inline-cache is on, not from the
         # runtime, so gc-merge's --gc-sections would discard it without this GC

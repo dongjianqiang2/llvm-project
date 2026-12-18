@@ -38,8 +38,15 @@ typedef enum {
   EJIT_REG_NONE = 4,      // sentinel (kept at 4 for table ABI stability)
   EJIT_REG_LIFECYCLE = 5, // lifecycle dimType-slot fixup (additive)
   EJIT_REG_FUNCINDEX = 6, // function dense-funcIndex fixup (additive)
-  EJIT_REG_ICACHE_SLOT = 7 // function inline-cache slot-pointer fixup (additive)
+  EJIT_REG_ICACHE_SLOT = 7, // function inline-cache slot-pointer fixup (additive)
+  EJIT_REG_VERSION_POLICY = 8 // per-entry routing policy, size = enum below
 } ejit_reg_type_t;
+
+typedef enum {
+  EJIT_VERSION_POLICY_INHERIT = 0,
+  EJIT_VERSION_POLICY_TRADITIONAL = 1,
+  EJIT_VERSION_POLICY_SELECTED = 2
+} ejit_version_policy_t;
 
 typedef struct {
   ejit_reg_type_t type;

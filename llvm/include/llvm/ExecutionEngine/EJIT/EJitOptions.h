@@ -38,14 +38,51 @@ struct Config {
   /// (~640 KB stripped runtime, P0-1) is incurred whenever the PGO component
   /// libs are linked, regardless of this flag; this flag only gates behavior.
   bool enablePgo = false;
+  /// Representative-PGO group sharing (V1, default OFF). When on, the compile
+  /// driver groups the cells of one candidate identity, elects ONE legal
+  /// representative per group generation, keeps non-representatives on their
+  /// AOT fallback until the group's immutable profile bundle is published, and
+  /// lets a member reuse the group's physical Tier-2 only after the emitter's
+  /// exact final-identity compare. Requires enablePgo (Async + normal online
+  /// PGO). Profile audit diagnostics may remain enabled alongside PGO; with
+  /// PGO off, the opt-in is rejected before any group/queue side effect.
+  bool enableRepresentativeSharing = false;
+  /// No-progress bound in ejit_taskpool_trace_now units (host nanoseconds,
+  /// SRE cycle counter ticks). Deployments must configure their clock scale.
+  uint64_t representativeIdleTimeoutTicks = 5000000000ULL;
+  /// Number of new sampling rounds allowed after timeout of the first round.
+  uint32_t representativeMaxReelections = 2;
+  /// Failed member final transforms may retry this many times after the first.
+  uint32_t representativeMaxFinalRetries = 2;
+  /// Keep dimension arguments live; specialize only authorized load results.
+  bool preserveDimensions = false;
+  bool enableVersionHashes = false;
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
   /// Build-option-gated runtime sampling. This reuses the temporary
   /// instrumented tier but does not require profile-guided optimization.
+  /// With enablePgo, diagnostics accompany normal PGOUse, not audit-only mode.
   bool enableProfileAudit = true;
 #else
   bool enableProfileAudit = false;
 #endif
 };
+
+/// The worker compiles for every attached peer. Distinguish baseline,
+/// audit-only and online PGO; worker-local hash capture is not a policy.
+inline uint64_t sharedCompilePolicyFingerprint(uint64_t Functions,
+                                               uint64_t Lifecycles,
+                                               const Config &Cfg) {
+  const uint64_t Legacy = Functions * 0x9e3779b97f4a7c15ULL ^ Lifecycles;
+  constexpr uint64_t PreservedTag = 0x505245535F44494DULL; // "PRES_DIM"
+  const auto Preserved =
+      Cfg.preserveDimensions || Cfg.enableRepresentativeSharing;
+  constexpr uint64_t OnlinePgoTag = 0x50474F5F4F4E4C4EULL;
+  constexpr uint64_t AuditOnlyTag = 0x50474F5F41554454ULL;
+  const uint64_t Profile = Cfg.enablePgo ? OnlinePgoTag
+                                         : (Cfg.enableProfileAudit ? AuditOnlyTag : 0);
+  return Legacy ^ Profile ^ (Preserved ? PreservedTag : 0) ^
+         (Cfg.enableRepresentativeSharing ? 0x5245505F53484152ULL : 0);
+}
 
 } // namespace ejit
 } // namespace llvm

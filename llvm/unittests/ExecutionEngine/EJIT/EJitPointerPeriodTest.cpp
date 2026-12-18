@@ -1517,6 +1517,8 @@ static void runOnlinePgoLifecycle(bool Lightweight,
     ASSERT_EQ(ejit_set_allocation_size_lookup(lookupAllocationSize, &Record),
               EJIT_OK);
   ASSERT_EQ(ejit_init_pgo(nullptr), EJIT_OK);
+  EXPECT_EQ(ejit_pgo_set_sample_interval(0), EJIT_ERR_INVALID_PARAM);
+  EXPECT_EQ(ejit_pgo_set_sample_interval(257), EJIT_ERR_INVALID_PARAM);
   const ejit_dim_pair_t Dim{CellDim, 1};
   using Probe = uint8_t (*)(uint8_t, uint16_t);
   constexpr unsigned SampleQuota = 64;
@@ -1534,6 +1536,11 @@ static void runOnlinePgoLifecycle(bool Lightweight,
 #endif
     bool ExecutedTier2 = false;
     unsigned Tier1Executions = 0;
+    unsigned BetweenSamples = 0;
+    // First generation exercises the production default; the next one
+    // checks a configurable interval without reconstructing the runtime.
+    if (Value == 2)
+      ASSERT_EQ(ejit_pgo_set_sample_interval(3), EJIT_OK);
     const auto Deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!ExecutedTier2 && std::chrono::steady_clock::now() < Deadline) {
@@ -1548,10 +1555,16 @@ static void runOnlinePgoLifecycle(bool Lightweight,
         // ORC may reuse the same address for different tiers or generations.
         if (Tier1Executions == SampleQuota)
           ExecutedTier2 = true;
-        else
+        else {
+          if (Tier1Executions)
+            EXPECT_EQ(BetweenSamples, Value == 1 ? 9u : 2u);
+          BetweenSamples = 0;
           ++Tier1Executions;
+        }
       } else {
         ASSERT_EQ(Status, EJIT_PENDING);
+        if (Tier1Executions && Tier1Executions < SampleQuota)
+          ++BetweenSamples;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
