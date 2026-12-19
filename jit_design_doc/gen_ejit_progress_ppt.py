@@ -49,8 +49,10 @@ FONT = "微软雅黑"
 I = Inches
 M = 0.42                 # 页边距(英寸)
 CW = 13.333 - 2 * M      # 内容宽度
-TODAY = datetime.now()
-REPORT_DATE = f"{TODAY:%Y.%m.%d}"
+# 可用参数指定日期(如 20261218), 用于重新生成某一天的 deck
+DECK_DATE = datetime.strptime(sys.argv[1], "%Y%m%d") if len(sys.argv) > 1 else datetime.now()
+DECK_TAG = f"{DECK_DATE:%Y%m%d}"
+REPORT_DATE = f"{DECK_DATE:%Y.%m.%d}"
 PERIOD_START = "2026-09-16"   # 上一版汇报之后算"本期"
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -79,10 +81,13 @@ def resolve_base_ref():
 
 
 def count_ejit_commits(since=None):
-    """全分支按(作者日期, 标题)去重的 [EJIT] 提交数。"""
-    args = ["log", "--all"] + (["--since=" + since] if since else [])
-    lines = git(*args, "--grep=\\[EJIT\\]", "--format=%ad %s", "--date=iso")
-    return len(set(lines.splitlines()))
+    """全分支按(作者日期, 标题)去重的 [EJIT] 提交数。
+
+    since 按提交日期过滤。这里不用 git 的 --since: 历史非线性时它会提前停止遍历, 结果随起点变化。
+    """
+    lines = git("log", "--all", "--grep=\\[EJIT\\]", "--format=%cd%x09%ad %s", "--date=iso")
+    return len({line.split("\t", 1)[1] for line in lines.split("\n")
+                if line and (not since or line[:10] >= since)})
 
 
 def collect_work_stats():
@@ -712,72 +717,86 @@ def page_roadmap():
     footer(s, 7)
 
 
-# ═══════════════════════════ 第 8 页: 编译器技术规划与畅想 ═══════════════════════════
-PERF = [("1", "学习型 Inliner 可解释化", "蒸馏 MLGO 黑盒 → 决策树规则, 可审计 / 可移植"),
-        ("2", "LLM Superoptimizer ★", "LLM propose + Alive2 verify, 重写 10-30 条指令"),
-        ("3", "神经代价模型", "替代 RegAlloc / Scheduler 启发式(异构硬件撑不住)"),
-        ("4", "PGO 无 profile 化", "GNN 预测分支频次, 让 PGO 民主化"),
-        ("5", "自动发掘 Combine 规则 ★", "扫手写汇编 diff, 自动产真实 LLVM patch")]
-SMALL = [("6", "学习型 Size Opt", "-Oz 继承者, MLGO 换 size reward"),
-         ("7", "LTO 学习型死代码消除", "预测运行时不可达 symbol(冷代码后置)"),
-         ("8", "AI 辅助 Pass 删除 / 瘦身", "定制 PassManager + 裁剪编译器 binary"),
-         ("9", "IR 学习型压缩", "bitcode / MIR 专用字典, 分布式编译加速")]
-RADICAL = [("夯", "自演化编译器", "编译时持续学习优化规则并固化进下版本, 传统编译器 5 年内或被淘汰", PRIM_DK, PRIM_TINT),
-           ("夯", "Verified-by-Default", "AI 自动生成性质证明, 代码默认带形式化证书(无 UB / data race)", PRIM_DK, PRIM_TINT),
-           ("顶级", "端到端可微编译器", "整条 pipeline 离散决策连续松弛, 端到端梯度优化运行时间", TEAL_DK, TEAL_TINT),
-           ("顶级", "程序综合替代编译", "编译器重写算法本身(O(n²)→O(n log n)), I/O 等价 + profile 验证", TEAL_DK, TEAL_TINT),
-           ("顶级", "神经符号混合 IR", "IR 节点可为神经嵌入, 中间阶段“模糊思考”后塌缩成符号", TEAL_DK, TEAL_TINT),
-           ("人上人", "跨层联合优化", "打破 编译器 / OS / 硬件 分层抽象, AI 学跨层隐性接口", GREEN, GREEN_TINT),
-           ("人上人", "多模态编译器", "读代码 + 注释 + commit + issue, 理解“程序意图”作优化信号", GREEN, GREEN_TINT)]
+# ═══════════════════════════ 第 8 页: 编译器技术规划 ═══════════════════════════
+# (技术点, 状态, 是什么, 与现有工作的结合点)
+PLAN = [
+    ("小型化", "运行库与生成代码更小", PRIM_DK, PRIM_TINT, [
+        ("DeduBB", "", "BOLT 的跨模块去重 Pass：内容相同、以 return 或尾调用结尾的基本块只留一份；AArch64 上在 BOLT 之上再减 4.22%",
+         "与 EJIT 多版本代码复用是同一思路：EJIT 在函数级，DeduBB 在基本块级"),
+        ("E-graph", "", "紧凑表示一个程序的全部等价形式，再按体积挑出最小的一种", ""),
+        ("Magellan", "", "用 AlphaEvolve 自动发现新的编译器优化启发式", ""),
+        ("LPO", "", "用大语言模型发现编译器漏掉的窥孔优化，生成的 LLVM IR 序列用 Alive2 验证（ASPLOS 2026）", ""),
+        ("分支重排函数合并", "", "块顺序不同、语义相同的函数，重排后合并成一份",
+         "放宽代表共享“最终 IR 完全一致”的要求，可提高共享率"),
+        ("Pass 协同优化", "", "联合调整多个 Pass 的参数与顺序，追求整体体积最优",
+         "用于运行库裁剪和 JIT 流水线调优"),
+    ]),
+    ("性能", "同样的硬件上跑得更快", TEAL_DK, TEAL_TINT, [
+        ("EJIT", "已落地", "时间窗常量 + 运行时特化：把窗口内不变的数据变成编译期常量", ""),
+        ("ASIMD", "进行中", "ARM 高级 SIMD（NEON）向量化；JIT 流水线已开启 NEON", ""),
+        ("Unison / Integrated Code Generation", "", "用约束求解把指令选择、寄存器分配、指令调度合成一步求解", ""),
+        ("Equality Saturation", "", "在 e-graph 上一次施加全部重写规则，再按代价模型挑出最快的程序", ""),
+        ("Superoptimization", "", "跳出常规优化流程的搜索式优化，直接寻找更优的指令序列", ""),
+        ("Polyhedral Compilation", "", "用多面体模型描述循环嵌套，做分块、融合、重排等变换",
+         "热点循环嵌套可在 JIT 中按运行时维度选择变换"),
+    ]),
+    ("AI for Compiler", "用学习模型替代手写启发式", AMBER_DK, AMBER_TINT, [
+        ("MLGO", "", "谷歌的 ML 引导优化框架，已并入 LLVM：用强化学习做内联和寄存器分配决策", ""),
+        ("CompileIQ", "", "NVIDIA 的编译器优化器：在 ptxas / nvcc 的编译搜索空间里为 kernel 搜索更优结果", ""),
+        ("Autoscheduler", "", "学习型自动调度：预测或搜索循环的调度方案（Halide / TVM 的 autoscheduler）", ""),
+        ("DeepTune", "", "用深度网络预测优化决策（循环展开因子、异构映射），取代手写启发式", ""),
+        ("AutoPhase", "", "用深度强化学习决定下一个执行哪个优化 Pass（FCCM 2019 / MLSys 2020）", ""),
+    ]),
+]
+PLAN_STEPS = [
+    "① 先把已有能力做深：EJIT 板端验收、向量化覆盖、代码共享率",
+    "② 再引入等价类方法：分支重排函数合并、E-graph 化简",
+    "③ 最后引入学习模型：从 Pass 排序与启发式搜索切入",
+]
+STATUS_STYLE = {"已落地": (GREEN, GREEN_TINT), "进行中": (AMBER_DK, AMBER_TINT)}
+LINE_H = 0.165   # 8.5pt 一行的高度
 
 
-def page_vision():
+def n_lines(text, pt, width):
+    return max(1, math.ceil(est_w(text, pt) / width))
+
+
+def page_plan():
     s = slide()
-    header(s, "编译器的技术规划与畅想", "AI × 传统编译器 · 用 AI 改造编译器本身")
-    rrect(s, M, 1.16, CW, 0.46, PRIM_TINT, line=None, radius=0.3)
-    txt(s, M, 1.16, CW, 0.46, [[("用 AI 改造传统编译器本身（而非用编译器服务 AI）· 两大落点：", 11.5, PRIM_DK, True),
-                               ("  ① 产出更优代码（性能）   ② 自身 / 产物更小更快（小型化）", 11.5, INK, True)]],
-        align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, check=True)
-    lx, lw = M, 6.2
-    txt(s, lx, 1.76, lw, 0.28, [[("渐进落地方向（9）", 12, INK, True), ("  ·  可工程化、能发论文、工业界会用", 9, MUTED, False)]],
-        anchor=MSO_ANCHOR.MIDDLE, check=True)
-    iy = 2.1
-    for (label, group) in [("性能优化（让编译器产出更优代码）", PERF), ("小型化（编译器自身 / 产物更小更快）", SMALL)]:
-        txt(s, lx, iy, lw, 0.26, [[(label, 10, PRIM_DK, True)]], anchor=MSO_ANCHOR.MIDDLE, check=True)
-        iy += 0.28
-        for (no, name, desc) in group:
-            star = "★" in name
-            card(s, lx, iy, lw, 0.37, fill=ROW_ALT)
-            txt(s, lx + 0.16, iy, 0.3, 0.37, [[(no, 11, PRIMARY, True)]],
-                align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, inset=0)
-            txt(s, lx + 0.5, iy, 2.4, 0.37, [[(name.replace(" ★", ""), 9.5, INK, True)] +
-                ([("  ★", 10, PRIMARY, True)] if star else [])], anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-            txt(s, lx + 2.95, iy, lw - 3.05, 0.37, [[(desc, 8, BODY, False)]],
-                anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-            iy += 0.405
-        iy += 0.06
-
-    rx = lx + lw + 0.22
-    rw = 13.333 - M - rx
-    txt(s, rx, 1.76, rw, 0.28, [[("颠覆性畅想（精选）", 12, INK, True), ("  ·  触及编译器根基假设", 9, MUTED, False)]],
-        anchor=MSO_ANCHOR.MIDDLE, check=True)
-    iy = 2.1
-    for (tier, name, desc, col, tint) in RADICAL:
-        card(s, rx, iy, rw, 0.55, bar=col)
-        pill(s, rx + 0.16, iy + 0.125, [(tier, 8, col, True)], tint, h=0.3, pad=0.08)
-        txt(s, rx + 0.82, iy + 0.03, rw - 0.96, 0.24, [[(name, 10.5, INK, True)]],
-            anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-        txt(s, rx + 0.82, iy + 0.27, rw - 0.96, 0.24, [[(desc, 8, BODY, False)]],
-            anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-        iy += 0.61
-    by = 6.5
-    rect(s, M, by, CW, 0.48, PRIM_TINT)
-    rect(s, M, by, 0.055, 0.48, PRIMARY)
-    txt(s, M + 0.18, by, CW - 0.3, 0.48, [[("推荐切入路径   ", 10, PRIM_DK, True),
-                                           ("① 快速出成果建声誉 → 自动挖 Combine 规则      ", 9, BODY, False),
-                                           ("② 立大功 → LLM Superoptimizer（Alive2 兜底）      ", 9, BODY, False),
-                                           ("③ 长跑 → 自演化 / Verified-by-Default", 9, BODY, False)]],
-        anchor=MSO_ANCHOR.MIDDLE, check=True)
+    header(s, "编译器的技术规划", "三个方向：小型化 · 性能 · AI for Compiler")
+    cw = (CW - 2 * 0.16) / 3
+    bottom = 0.0
+    for i, (title, goal, col, tint, items) in enumerate(PLAN):
+        x, y = M + i * (cw + 0.16), 1.2
+        rect(s, x, y, cw, 0.46, tint)
+        txt(s, x + 0.16, y, cw - 0.3, 0.46, [[(title, 12.5, col, True), ("    " + goal, 9, BODY, False)]],
+            anchor=MSO_ANCHOR.MIDDLE, check=True)
+        y += 0.58
+        for (name, status, desc, tie) in items:
+            txt(s, x + 0.02, y, cw - 0.04, 0.24, [[("• ", 10, col, True), (name, 10.5, INK, True)]],
+                anchor=MSO_ANCHOR.MIDDLE, check=True, inset=0)
+            if status:
+                sc, st = STATUS_STYLE[status]
+                pill(s, x + 0.02 + est_w("• ", 10) + est_w(name, 10.5) + 0.12, y + 0.015,
+                     [(status, 8, sc, True)], st, h=0.21, pad=0.08)
+            y += 0.25
+            for (text, tcol, lead) in [(desc, BODY, ""), (tie, col, "→ ")]:
+                if not text:
+                    continue
+                n = n_lines(lead + text, 8.5, cw - 0.22)
+                txt(s, x + 0.17, y, cw - 0.2, n * LINE_H + 0.03, [[(lead + text, 8.5, tcol, False)]], inset=0)
+                y += n * LINE_H + 0.03
+            y += 0.09
+        bottom = max(bottom, y)
+    by = 6.34
+    if bottom > by:
+        OVERFLOW.append(f"第 8 页栏内容底部 {bottom:.2f}in 超过 {by}in")
+    rect(s, M, by, CW, 0.5, PRIM_TINT)
+    rect(s, M, by, 0.055, 0.5, PRIMARY)
+    runs = [("推进思路   ", 9.5, PRIM_DK, True)]
+    for step in PLAN_STEPS:
+        runs.append((step + "      ", 8.5, BODY, False))
+    txt(s, M + 0.18, by, CW - 0.3, 0.5, [runs], anchor=MSO_ANCHOR.MIDDLE, check=True)
     footer(s, 8)
 
 
@@ -807,8 +826,8 @@ def main():
     page_table(5, ITEMS[17:], "异步编译调度 / Taskpool · 多版本代码复用 · 横切支柱")
     page_data()
     page_roadmap()
-    page_vision()
-    out = REPO_ROOT / "jit_design_doc" / f"EJIT进展_{TODAY:%Y%m%d}.pptx"
+    page_plan()
+    out = REPO_ROOT / "jit_design_doc" / f"EJIT进展_{DECK_TAG}.pptx"
     prs.save(out)
     print("已生成:", out)
     print(f"共 {len(prs.slides)} 页; 增量 {fmt_k(ws['added'])} 行, [EJIT] 提交 {commits}")
