@@ -53,15 +53,11 @@ CW = 13.333 - 2 * M      # 内容宽度
 DECK_DATE = datetime.strptime(sys.argv[1], "%Y%m%d") if len(sys.argv) > 1 else datetime.now()
 DECK_TAG = f"{DECK_DATE:%Y%m%d}"
 REPORT_DATE = f"{DECK_DATE:%Y.%m.%d}"
-PERIOD_START = "2026-09-16"   # 上一版汇报之后算"本期"
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BASE_REF_CANDIDATES = ("release/21.x", "origin/release/21.x")
 # GitHub 已合并 PR 数(2026-12-18 查询); squash 合并的提交在本地仓库看不到
 MERGED_PRS = 169
-MERGED_PRS_THIS_PERIOD = 20
-PREV_ADDED_K = 96.9     # 上一版(20260916)的数字
-PREV_DOCS = 30
 NO_STYLE = "{2D5ABB26-0587-4C30-8999-92F81FD0307C}"
 
 
@@ -80,14 +76,10 @@ def resolve_base_ref():
     return BASE_REF_CANDIDATES[0]
 
 
-def count_ejit_commits(since=None):
-    """全分支按(作者日期, 标题)去重的 [EJIT] 提交数。
-
-    since 按提交日期过滤。这里不用 git 的 --since: 历史非线性时它会提前停止遍历, 结果随起点变化。
-    """
-    lines = git("log", "--all", "--grep=\\[EJIT\\]", "--format=%cd%x09%ad %s", "--date=iso")
-    return len({line.split("\t", 1)[1] for line in lines.split("\n")
-                if line and (not since or line[:10] >= since)})
+def count_ejit_commits():
+    """全分支按(作者日期, 标题)去重的 [EJIT] 提交数。"""
+    lines = git("log", "--all", "--grep=\\[EJIT\\]", "--format=%ad %s", "--date=iso")
+    return len({line for line in lines.split("\n") if line})
 
 
 def collect_work_stats():
@@ -220,7 +212,8 @@ def header(s, title, subtitle):
     rect(s, M, 1.0, CW, 0.012, BORDER)
 
 
-def footer(s, page):
+def footer(s):
+    page = len(prs.slides)
     txt(s, M, 7.12, 8.0, 0.24, [[(f"EmbeddedJIT 进展汇报 · {REPORT_DATE}", 8, MUTED, False)]])
     txt(s, 13.333 - M - 1.2, 7.12, 1.2, 0.24, [[(str(page), 9, MUTED, True)]], align=PP_ALIGN.RIGHT)
 
@@ -308,7 +301,7 @@ def flow_rows(groups, avail, label_w=0.0, gap=0.08, pad=0.1):
     return rows
 
 
-# ═══════════════════════════ 第 2 页: 架构与完成情况 ═══════════════════════════
+# ═══════════════════════════ 第 2 页: 架构、完成情况与里程碑 ═══════════════════════════
 def C(n, name, st=OK, new=False):
     return (n, name, st, new)
 
@@ -320,9 +313,9 @@ def chip_runs(c):
             (f" {st}", 9, ST_COLOR[st], True)]
 
 
-# (标题, 说明, [(行标签, [chip...])], 与说明同排的 chip)
+# (标题, chip 右侧的说明, [(行标签, [chip...])], 与说明同排的 chip); 标题为 None 的层只有一行
 LAYERS = [
-    (None, "时间窗内的数据当作编译期常量，特化失败回退 AOT", [], C(1, "时间窗常量 + 运行时特化")),
+    (None, "窗口内的数据当作编译期常量，特化失败回退 AOT", [], C(1, "时间窗常量 + 运行时特化")),
     (None, "ejit_entry / ejit_dim / ejit_free_dim / ejit_period_const / ejit_group / ejit_bound_ptr / ejit_guard",
      [], C(2, "Clang 7 属性标注面")),
     ("AOT 编译期（两阶段）", None, [
@@ -343,77 +336,8 @@ LAYERS = [
         C(23, "稠密槽注册表"), C(24, "SRE 平台抽象"), C(25, "并发原语"), C(26, "诊断观测"),
         C(27, "LLVM 裁剪"), C(28, "BareMetal 裸核"), C(32, "旧模式退役 · 路径合并", OK, True)])], None),
 ]
+CHIP_H, PITCH, LAYER_GAP = 0.23, 0.27, 0.06
 
-
-def page_overview(ws, commits, n_total, n_done, n_pend):
-    s = slide()
-    header(s, "EJIT 整体架构与完成情况",
-           "EmbeddedJIT · 时间窗常量 + 运行时特化 · 2026.05 – 2026.12 · 青色为本期新增")
-    lx, lw, y, gap, label_w = M, 8.5, 1.16, 0.07, 0.86
-    inner = lw - 0.36 - label_w
-    for (title, sub, rows, inline) in LAYERS:
-        groups = [[chip_runs(c) for c in chips] for (_, chips) in rows]
-        n_rows = sum(flow_rows(g, inner, label_w if label else 0) for (label, _), g in zip(rows, groups))
-        h = 0.05 + 0.28 + (0.2 if sub else 0) + n_rows * 0.31 + 0.03
-        card(s, lx, y, lw, h)
-        ty = y + 0.05
-        if inline:
-            chip(s, lx + 0.18, ty, chip_runs(inline), fill=TEAL_TINT if inline[3] else PRIM_TINT, line=None)
-        else:
-            txt(s, lx + 0.18, ty, lw - 0.3, 0.28, [[(title, 12, INK, True)]], anchor=MSO_ANCHOR.MIDDLE, check=True)
-        ty += 0.28
-        if sub:
-            txt(s, lx + 0.18, ty, lw - 0.3, 0.2, [[(sub, 9, MUTED, False)]], anchor=MSO_ANCHOR.MIDDLE, check=True)
-            ty += 0.2
-        for (label, _), g in zip(rows, groups):
-            lw_ = label_w if label else 0
-            if label:
-                txt(s, lx + 0.18, ty, label_w - 0.06, 0.26, [[(label, 9.5, PRIM_DK, True)]],
-                    anchor=MSO_ANCHOR.MIDDLE, check=True)
-            ty += 0.31 * flow(s, lx + 0.18, ty, inner, g, label_w=lw_)
-        y += h + gap
-    x = lx + 0.18
-    x += pill(s, x, y + 0.02, [(OK + " 已实现使用", 9, GREEN, True)], GREEN_TINT, h=0.26) + 0.1
-    x += pill(s, x, y + 0.02, [(PEND + " 已合入 · 板端验收中", 9, AMBER_DK, True)], AMBER_TINT, h=0.26) + 0.1
-    x += chip(s, x, y + 0.02, [("本期新增", 9, TEAL_DK, True)], fill=TEAL_TINT, line=None) + 0.1
-    txt(s, x, y + 0.02, 2.0, 0.26, [[("★ 核心价值", 9, PRIM_DK, True)]], anchor=MSO_ANCHOR.MIDDLE, inset=0)
-
-    # 右栏: 完成情况 + 工作量
-    rx = lx + lw + 0.18
-    rw = 13.333 - M - rx
-    ry = 1.16
-    txt(s, rx, ry, rw, 0.3, [[("完成情况", 12.5, INK, True)]], anchor=MSO_ANCHOR.MIDDLE)
-    ry += 0.34
-    rect(s, rx, ry, rw, 0.84, PRIM_TINT)
-    for i, (v, k) in enumerate([(str(n_total), "个技术点"), ("6", "个层域")]):
-        bx = rx + 0.2 + i * 1.85
-        txt(s, bx, ry, 0.72, 0.84, [[(v, 30, PRIM_DK, True)]], anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-        txt(s, bx + 0.72, ry, 1.0, 0.84, [[(k, 10, BODY, False)]], anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-    ry += 0.96
-    for (v, k, d, col, tint) in [(str(n_done), "已实现使用", "代码完成并接入", GREEN, GREEN_TINT),
-                                 (str(n_pend), "已合入 · 板端验收中", "本期新增的代码复用能力", AMBER, AMBER_TINT)]:
-        rect(s, rx, ry, rw, 0.56, tint)
-        txt(s, rx + 0.18, ry, 0.6, 0.56, [[(v, 20, col, True)]], anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-        txt(s, rx + 0.78, ry + 0.04, rw - 0.9, 0.26, [[(k, 10.5, INK, True)]], anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-        txt(s, rx + 0.78, ry + 0.29, rw - 0.9, 0.22, [[(d, 8, MUTED, False)]], anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-        ry += 0.64
-    txt(s, rx, ry, rw, 0.3, [[("工作量数据", 12.5, INK, True)]], anchor=MSO_ANCHOR.MIDDLE)
-    ry += 0.32
-    work = [
-        (fmt_k(ws["added"]) + " 行", "全部增量"), (fmt_k(ws["code"]) + " 行", "代码增量"),
-        (fmt_k(ws["test"]) + " 行", "测试 / 验证"), (f"{commits}+", "EJIT 提交"),
-        (str(MERGED_PRS), "已合并 PR"), (str(ws["docs"]), "设计文档"),
-        ("7 个", "Clang 属性"), ("1,022 个", "gtest 用例"),
-        ("83 个", "lit 用例"), ("40 个", "集成测试"),
-        ("aarch64_be", "SRE 裸核"), ("spec5", "开发主线"),
-    ]
-    tw = (rw - 0.1) / 2
-    for i, (v, k) in enumerate(work):
-        tile(s, rx + (i % 2) * (tw + 0.1), ry + (i // 2) * 0.5, tw, 0.46, v, k)
-    footer(s, 2)
-
-
-# ═══════════════════════════ 第 3 页: 里程碑时间轴 ═══════════════════════════
 MILESTONES = [
     ("05.09", "项目立项"), ("05.25", "AOT + 运行时主体"), ("06.16", "demo 打通"),
     ("06.22", "跨核共享 taskpool"), ("07.11", "在线 PGO 设计"), ("07.22", "Inline Cache 直跳"),
@@ -426,69 +350,107 @@ MILESTONES = [
 OLD_NODES = 11   # 前 11 个是上一版汇报已有的里程碑
 
 
-def page_timeline(ws, commits):
+def page_overview(ws, commits, n_total, n_done, n_pend):
     s = slide()
-    header(s, "里程碑：从基础能力到多版本代码复用",
-           "2026.05 – 2026.12 · 上半段建成端到端能力，本期深化特化并合入代码复用")
-    n = len(MILESTONES)
-    x0, x1, ly = M + 0.66, 13.333 - M - 0.66, 3.5
-    step = (x1 - x0) / (n - 1)
-    cut = x0 + step * (OLD_NODES - 0.5)
-    bands = [
-        (M, cut - M, PRIM_TINT, PRIM_DK, "2026.05 – 2026.09 · 基础能力建成",
-         "属性标注 → AOT 两阶段 → 运行时特化引擎 → 跨核共享 taskpool → 在线 PGO"),
-        (cut, 13.333 - M - cut, TEAL_TINT, TEAL_DK, "本期 2026.09 – 2026.12 · 特化深化与代码复用",
-         "指针 period · 局部 free_dim · NEON 向量化 · 旧模式退役 · 多版本代码复用"),
+    header(s, "EJIT 整体架构、完成情况与里程碑",
+           "EmbeddedJIT · 时间窗常量 + 运行时特化 · 2026.05 – 2026.12 · 青色为本期新增")
+    lx, lw, y, label_w = M, 8.5, 1.16, 0.86
+    inner = lw - 0.36 - label_w
+    for (title, note, rows, inline) in LAYERS:
+        groups = [[chip_runs(c) for c in chips] for (_, chips) in rows]
+        n_rows = sum(flow_rows(g, inner, label_w if label else 0) for (label, _), g in zip(rows, groups))
+        h = 0.02 + (0.24 if title else CHIP_H) + n_rows * PITCH + 0.02
+        card(s, lx, y, lw, h)
+        ty = y + 0.02
+        if inline:
+            w = chip(s, lx + 0.18, ty, chip_runs(inline), h=CHIP_H,
+                     fill=TEAL_TINT if inline[3] else PRIM_TINT, line=None)
+            txt(s, lx + 0.18 + w + 0.14, ty, lw - w - 0.5, CHIP_H, [[(note, 8, MUTED, False)]],
+                anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
+        else:
+            txt(s, lx + 0.18, ty, lw - 0.3, 0.24, [[(title, 11.5, INK, True)]],
+                anchor=MSO_ANCHOR.MIDDLE, check=True)
+            ty += 0.24
+        for (label, _), g in zip(rows, groups):
+            lw_ = label_w if label else 0
+            if label:
+                txt(s, lx + 0.18, ty, label_w - 0.06, CHIP_H, [[(label, 9, PRIM_DK, True)]],
+                    anchor=MSO_ANCHOR.MIDDLE, check=True)
+            ty += PITCH * flow(s, lx + 0.18, ty, inner, g, label_w=lw_, pitch=PITCH, h=CHIP_H)
+        y += h + LAYER_GAP
+
+    # 右栏: 完成情况 + 工作量
+    rx = lx + lw + 0.18
+    rw = 13.333 - M - rx
+    ry = 1.16
+    x = rx
+    for (v, k, col, tint, w) in [(str(n_total), "技术点", PRIM_DK, PRIM_TINT, 0.95),
+                                 (str(n_done), "已实现使用", GREEN, GREEN_TINT, 1.2),
+                                 (str(n_pend), "已合入 · 板端验收中", AMBER_DK, AMBER_TINT, rw - 2.27)]:
+        rect(s, x, ry, w, 0.56, tint)
+        txt(s, x + 0.12, ry, w - 0.2, 0.34, [[(v, 18, col, True)]],
+            anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
+        txt(s, x + 0.12, ry + 0.33, w - 0.2, 0.23, [[(k, 8.5, BODY, False)]],
+            anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
+        x += w + 0.06
+    ry += 0.66
+    txt(s, rx, ry, rw, 0.26, [[("工作量数据", 11.5, INK, True)]], anchor=MSO_ANCHOR.MIDDLE)
+    ry += 0.3
+    work = [
+        (fmt_k(ws["added"]) + " 行", "全部增量"), (fmt_k(ws["code"]) + " 行", "代码增量"),
+        (fmt_k(ws["test"]) + " 行", "测试 / 验证"), (f"{commits}+", "EJIT 提交"),
+        (str(MERGED_PRS), "已合并 PR"), (str(ws["docs"]), "设计文档"),
+        ("7 个", "Clang 属性"), ("1,022 个", "gtest 用例"),
+        ("83 个", "lit 用例"), ("40 个", "集成测试"),
+        ("aarch64_be", "SRE 裸核"), ("spec5", "开发主线"),
     ]
-    for (bx, bw, tint, col, title, desc) in bands:
-        rrect(s, bx, 1.2, bw - 0.06, 0.92, tint, line=None, radius=0.08)
-        txt(s, bx + 0.2, 1.26, bw - 0.46, 0.3, [[(title, 12, col, True)]], anchor=MSO_ANCHOR.MIDDLE, check=True)
-        txt(s, bx + 0.2, 1.56, bw - 0.46, 0.5, [[(desc, 8.5, BODY, False)]], anchor=MSO_ANCHOR.MIDDLE, check="multi")
+    tw = (rw - 0.1) / 2
+    for i, (v, k) in enumerate(work):
+        tile(s, rx + (i % 2) * (tw + 0.1), ry + (i // 2) * 0.5, tw, 0.46, v, k)
+
+    # 底部: 里程碑时间轴, 图例与标题同一行
+    ty = y + 0.1
+    txt(s, M, ty, 2.4, 0.26, [[("里程碑", 11, INK, True), ("   2026.05 – 2026.12", 9, MUTED, False)]],
+        anchor=MSO_ANCHOR.MIDDLE, check=True)
+    txt(s, M + 2.4, ty, 4.0, 0.26, [[("蓝色 2026.05 – 09 基础能力建成 · 青色 本期特化深化与代码复用", 8.5, MUTED, False)]],
+        anchor=MSO_ANCHOR.MIDDLE, check=True)
+    legend = [([(OK + " 已实现使用", 9, GREEN, True)], GREEN_TINT),
+              ([(PEND + " 已合入 · 板端验收中", 9, AMBER_DK, True)], AMBER_TINT),
+              ([("本期新增", 9, TEAL_DK, True)], TEAL_TINT),
+              ([("★ 核心价值", 9, PRIM_DK, True)], None)]
+    x = 13.333 - M
+    for runs, fill in reversed(legend):
+        x -= runs_w(runs, 0.12)
+        if fill:
+            pill(s, x, ty, runs, fill, h=0.24)
+        else:
+            txt(s, x, ty, runs_w(runs, 0.12), 0.26, [runs], align=PP_ALIGN.CENTER,
+                anchor=MSO_ANCHOR.MIDDLE, inset=0)
+        x -= 0.1
+    n = len(MILESTONES)
+    x0, x1 = M + 0.66, 13.333 - M - 0.66
+    step = (x1 - x0) / (n - 1)
+    ly = ty + 0.84
+    cut = x0 + step * (OLD_NODES - 0.5)
     rect(s, x0, ly, cut - x0, 0.03, PRIM_TINT2)
     rect(s, cut, ly, x1 - cut, 0.03, TEAL)
     for i, (date, label) in enumerate(MILESTONES):
         cx, col = x0 + step * i, (PRIMARY if i < OLD_NODES else TEAL)
-        oval(s, cx - 0.09, ly - 0.075, 0.18, col, line=WHITE, line_w=1.2)
-        date_box = (cx - 0.4, 0.8, 0.24)
-        name_box = (cx - 0.65, 1.3, 0.28)
+        oval(s, cx - 0.07, ly - 0.06, 0.15, col, line=WHITE, line_w=1.0)
         if i % 2 == 0:   # 上方: 名称在上, 日期贴线
-            txt(s, name_box[0], ly - 0.7, name_box[1], name_box[2], [[(label, 8.5, INK, True)]],
+            txt(s, cx - 0.65, ly - 0.58, 1.3, 0.26, [[(label, 8.5, INK, True)]],
                 align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.BOTTOM, check=True, inset=0)
-            txt(s, date_box[0], ly - 0.4, date_box[1], date_box[2], [[(date, 9, col, True)]],
+            txt(s, cx - 0.4, ly - 0.3, 0.8, 0.2, [[(date, 8.5, col, True)]],
                 align=PP_ALIGN.CENTER, check=True, inset=0)
         else:
-            txt(s, date_box[0], ly + 0.17, date_box[1], date_box[2], [[(date, 9, col, True)]],
+            txt(s, cx - 0.4, ly + 0.1, 0.8, 0.2, [[(date, 8.5, col, True)]],
                 align=PP_ALIGN.CENTER, check=True, inset=0)
-            txt(s, name_box[0], ly + 0.42, name_box[1], name_box[2], [[(label, 8.5, INK, True)]],
+            txt(s, cx - 0.65, ly + 0.31, 1.3, 0.26, [[(label, 8.5, INK, True)]],
                 align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.TOP, check=True, inset=0)
-
-    ty = 4.62
-    txt(s, M, ty, CW, 0.3, [[("本期概览", 12.5, INK, True), (f"   2026.09.16 – {REPORT_DATE}", 10, MUTED, False)]],
-        anchor=MSO_ANCHOR.MIDDLE, check=True)
-    stats = [("+" + str(MERGED_PRS_THIS_PERIOD), "已合并 PR"), (f"+{commits}", "EJIT 提交"),
-             (f"+{ws['added'] / 1000 - PREV_ADDED_K:.1f}K 行", "全部增量"),
-             (f"+{ws['docs'] - PREV_DOCS}", "设计文档"), ("+4", "技术点")]
-    sw_ = (CW - 4 * 0.1) / 5
-    for i, (v, k) in enumerate(stats):
-        x = M + i * (sw_ + 0.1)
-        rect(s, x, ty + 0.38, sw_, 0.62, ROW_ALT, line=BORDER, line_w=0.5)
-        txt(s, x + 0.14, ty + 0.38, sw_ - 0.2, 0.62, [[(v, 17, TEAL_DK, True), ("  " + k, 9.5, BODY, False)]],
-            anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-    lines = [
-        ("特化能力扩展", ["指针形态 period 与未知边界指针见证折叠", "局部变量 free_dim 的值边界", "JIT 流水线开启 NEON 向量化"]),
-        ("运行时简化", ["同步编译、私有 taskpool 等旧模式退役", "注册 · 编译 · 缓存查找路径合并", "属性词汇统一，后端裁剪稳定开关"]),
-        ("多版本代码复用", ["代表采样 + 精确 T2 共享", "保留维度 + 版本哈希 + 字段折叠", "选择性多版本特化（按入口名单）"]),
-    ]
-    cw = (CW - 2 * 0.14) / 3
-    for i, (title, items) in enumerate(lines):
-        x = M + i * (cw + 0.14)
-        card(s, x, 5.78, cw, 1.2, bar=TEAL, fill=ROW_ALT)
-        txt(s, x + 0.18, 5.82, cw - 0.3, 0.28, [[(title, 11, TEAL_DK, True)]], anchor=MSO_ANCHOR.MIDDLE, check=True)
-        txt(s, x + 0.18, 6.12, cw - 0.3, 0.82, [[("· " + it, 9, BODY, False)] for it in items], check="multi", inset=0)
-    footer(s, 3)
+    footer(s)
 
 
-# ═══════════════════════════ 第 4–5 页: 详细技术项 ═══════════════════════════
+# ═══════════════════════════ 第 3–4 页: 详细技术项 ═══════════════════════════
 # (编号, 技术点, 层, 状态, 关键设计决策 / 验证, 是否本期新增)
 ITEMS = [
     (1, "时间窗常量 + 运行时特化", "全局", OK, "立身之本: 时间窗内数据当编译期常量特化, 失败回退 AOT", False),
@@ -526,9 +488,9 @@ ITEMS = [
 ]
 
 
-def page_table(page, items, subtitle):
+def page_table(part, items, subtitle):
     s = slide()
-    header(s, f"详细技术项（{page - 3}/2）", subtitle)
+    header(s, f"详细技术项（{part}/2）", subtitle)
     cols = [(0.5, PP_ALIGN.CENTER), (3.0, PP_ALIGN.LEFT), (0.85, PP_ALIGN.CENTER),
             (1.1, PP_ALIGN.CENTER), (7.041, PP_ALIGN.LEFT)]
     heights = (0.34, 0.296)
@@ -567,10 +529,10 @@ def page_table(page, items, subtitle):
     txt(s, x, y, CW - (x - M), 0.26, [[("★ 核心价值", 9, PRIM_DK, True),
                                        ("    状态依据：已合并 PR 与设计文档中的验证记录", 8.5, MUTED, False)]],
         anchor=MSO_ANCHOR.MIDDLE, check=True, inset=0)
-    footer(s, page)
+    footer(s)
 
 
-# ═══════════════════════════ 第 6 页: 验证与实测 ═══════════════════════════
+# ═══════════════════════════ 第 5 页: 验证与实测 ═══════════════════════════
 DATA_COLS = [
     ("板端 · SRE 裸核（aarch64_be）", PRIM_DK, PRIM_TINT, [
         ("594 → 290", "逻辑 T2 版本 → 物理代码对象",
@@ -599,38 +561,66 @@ DATA_COLS = [
 ]
 
 
+HEADLINE = ("无线 L2 NR 典型 benchmark", "通过 EJIT 运行时特化、异步编译等关键技术突破",
+            [("20.2%", "单小区：小型调度核 CPU 性能提升"), ("13.5%", "多小区：性能提升")])
+
+
 def page_data():
     s = slide()
-    header(s, "验证与实测数据", "按测试环境分开标注 · 板端数据是代码对象计数，业务加速比尚未实测")
+    header(s, "验证与实测数据", "业务 benchmark 的实测收益见顶部，其余数据按测试环境分开标注")
+
+    # 顶部: 业务实测收益
+    by, bh = 1.16, 1.32
+    rect(s, M, by, CW, bh, PRIM_TINT)
+    rect(s, M, by, 0.07, bh, PRIMARY)
+    txt(s, M + 0.28, by + 0.12, 5.8, 0.24, [[("业务实测 · 当前收益", 10, PRIM_DK, True)]],
+        anchor=MSO_ANCHOR.MIDDLE, check=True)
+    txt(s, M + 0.28, by + 0.37, 5.8, 0.42, [[(HEADLINE[0], 20, INK, True)]],
+        anchor=MSO_ANCHOR.MIDDLE, check=True)
+    txt(s, M + 0.28, by + 0.81, 5.8, 0.38, [[(HEADLINE[1], 10.5, BODY, False)]],
+        anchor=MSO_ANCHOR.MIDDLE, check=True)
+    kw = 2.9
+    for i, (v, k) in enumerate(HEADLINE[2]):
+        x = 13.333 - M - 0.16 - (2 - i) * (kw + 0.14)
+        rect(s, x, by + 0.14, kw, bh - 0.28, WHITE, line=PRIM_TINT2, line_w=1.0)
+        txt(s, x + 0.2, by + 0.14, kw - 0.3, 0.64, [[(v, 34, PRIM_DK if i == 0 else TEAL_DK, True)]],
+            anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
+        txt(s, x + 0.2, by + 0.78, kw - 0.3, bh - 0.92, [[(k, 9.5, BODY, False)]],
+            anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
+
+    # 下方: 按测试环境分开的支撑数据
+    top, ch = by + bh + 0.14, 3.2
     cw = (CW - 2 * 0.14) / 3
     for i, (title, col, tint, kpis) in enumerate(DATA_COLS):
         x = M + i * (cw + 0.14)
-        rect(s, x, 1.18, cw, 4.42, WHITE, line=BORDER, line_w=0.6)
-        rect(s, x, 1.18, cw, 0.42, tint)
-        txt(s, x + 0.16, 1.18, cw - 0.3, 0.42, [[(title, 10, col, True)]], anchor=MSO_ANCHOR.MIDDLE, check=True)
-        y = 1.74
+        rect(s, x, top, cw, ch, WHITE, line=BORDER, line_w=0.6)
+        rect(s, x, top, cw, 0.4, tint)
+        txt(s, x + 0.16, top, cw - 0.3, 0.4, [[(title, 10, col, True)]], anchor=MSO_ANCHOR.MIDDLE, check=True)
+        y = top + 0.46
         for (v, k, note) in kpis:
-            txt(s, x + 0.18, y, cw - 0.36, 0.42, [[(v, 22, col, True)]], anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-            txt(s, x + 0.18, y + 0.44, cw - 0.36, 0.26, [[(k, 10.5, INK, True)]], anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-            txt(s, x + 0.18, y + 0.72, cw - 0.36, 0.54, [[(note, 9, BODY, False)]], check="multi", inset=0)
-            y += 1.28
-    y = 5.78
+            txt(s, x + 0.18, y, cw - 0.36, 0.34, [[(v, 18, col, True)]], anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
+            txt(s, x + 0.18, y + 0.34, cw - 0.36, 0.21, [[(k, 9.5, INK, True)]],
+                anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
+            txt(s, x + 0.18, y + 0.56, cw - 0.36, 0.32, [[(note, 8, BODY, False)]], check="multi", inset=0)
+            y += 0.9
+
+    y = top + ch + 0.12
     txt(s, M, y, 1.5, 0.3, [[("回归与压力验证", 10, INK, True)]], anchor=MSO_ANCHOR.MIDDLE, check=True)
     x = M + 1.5
     for (v, k, tint, col) in [("438 / 438", "原生全套回归", GREEN_TINT, GREEN),
                               ("1000 / 1000", "并发压力（独立进程）", GREEN_TINT, GREEN),
                               ("1,022 · 83 · 40", "gtest · lit · 集成测试", PRIM_TINT, PRIM_DK),
-                              ("待实测", "板端业务加速比 · I-cache refill", AMBER_TINT, AMBER_DK)]:
+                              ("待实测", "PMU 基线：I-cache refill 率", AMBER_TINT, AMBER_DK)]:
         x += chip(s, x, y, [(v + "  ", 10, col, True), (k, 8.5, BODY, False)],
                   fill=tint, line=None, h=0.3, pad=0.14) + 0.12
-    txt(s, M, 6.28, CW, 0.6, [[
+    txt(s, M, y + 0.42, CW, 0.5, [[
         ("出处：EJIT_REPRESENTATIVE_ASYNC_SAMPLING.md · EJIT_CONFIG_ACCESSOR_PERFORMANCE_20261208.md · "
          "EJIT_SELECTIVE_MULTI_VERSION.md · EJIT_CACHE_QUERY_PERF.md · EJIT_ICACHE_MULTIVERSION.md · EJIT_LIBRARY_TRIMMING.md",
          7.5, MUTED, False)]], check="multi")
-    footer(s, 6)
+    footer(s)
 
 
-# ═══════════════════════════ 第 7 页: 后续工作规划 ═══════════════════════════
+# ═══════════════════════════ 第 6 页: 后续工作规划 ═══════════════════════════
 REVIEW = [  # 上期(2026.09)规划 12 项的完成情况
     (OK, "特化面扩展"), (OK, "诊断完善"), (OK, "裁剪体积"), (OK, "spec4 → spec5"),
     (PEND, "压测长稳"), (PEND, "收益基线"), (PEND, "PGO go/no-go"), (PEND, "Benchmark 体系"),
@@ -714,10 +704,10 @@ def page_roadmap():
             anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
         txt(s, x + 0.14, dy + 0.53, dw - 0.28, 0.27, [[(desc, 8.5, BODY, False)]],
             anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
-    footer(s, 7)
+    footer(s)
 
 
-# ═══════════════════════════ 第 8 页: 编译器技术规划 ═══════════════════════════
+# ═══════════════════════════ 第 7 页: 编译器技术规划 ═══════════════════════════
 # (技术点, 状态, 是什么, 与现有工作的结合点)
 PLAN = [
     ("小型化", "运行库与生成代码更小", PRIM_DK, PRIM_TINT, [
@@ -790,14 +780,14 @@ def page_plan():
         bottom = max(bottom, y)
     by = 6.34
     if bottom > by:
-        OVERFLOW.append(f"第 8 页栏内容底部 {bottom:.2f}in 超过 {by}in")
+        OVERFLOW.append(f"编译器技术规划页的栏内容底部 {bottom:.2f}in 超过 {by}in")
     rect(s, M, by, CW, 0.5, PRIM_TINT)
     rect(s, M, by, 0.055, 0.5, PRIMARY)
     runs = [("推进思路   ", 9.5, PRIM_DK, True)]
     for step in PLAN_STEPS:
         runs.append((step + "      ", 8.5, BODY, False))
     txt(s, M + 0.18, by, CW - 0.3, 0.5, [runs], anchor=MSO_ANCHOR.MIDDLE, check=True)
-    footer(s, 8)
+    footer(s)
 
 
 def page_cover():
@@ -821,9 +811,8 @@ def main():
     page_cover()
     page_overview(ws, commits, len(ITEMS), sum(1 for it in ITEMS if it[3] == OK),
                   sum(1 for it in ITEMS if it[3] == PEND))
-    page_timeline(ws, count_ejit_commits(PERIOD_START))
-    page_table(4, ITEMS[:17], "范式 · 前端 · AOT 编译期 · 运行时特化引擎")
-    page_table(5, ITEMS[17:], "异步编译调度 / Taskpool · 多版本代码复用 · 横切支柱")
+    page_table(1, ITEMS[:17], "范式 · 前端 · AOT 编译期 · 运行时特化引擎")
+    page_table(2, ITEMS[17:], "异步编译调度 / Taskpool · 多版本代码复用 · 横切支柱")
     page_data()
     page_roadmap()
     page_plan()
