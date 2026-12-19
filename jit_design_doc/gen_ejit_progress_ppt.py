@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """生成 EJIT 进展汇报 PPT —— 浅色述职风格(文件名按当前日期动态命名)。"""
 import math
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -36,6 +37,7 @@ VIOLET_TINT = RGBColor(0xEF, 0xEF, 0xFB)
 BORDER      = RGBColor(0xDA, 0xE3, 0xEC)
 ROW_ALT     = RGBColor(0xF7, 0xFA, 0xFD)
 WHITE       = RGBColor(0xFF, 0xFF, 0xFF)
+HIGHLIGHT   = RGBColor(0xFF, 0xE7, 0xA8)   # 关键词高亮底色
 
 OK, PEND, TODO = "✓", "◐", "○"
 ST_COLOR = {OK: GREEN, PEND: AMBER, TODO: MUTED}
@@ -182,7 +184,8 @@ def txt(s, x, y, w, h, paras, align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP, check=
     for i, para in enumerate(paras):
         p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
         p.alignment = align
-        for (t, sz, col, bold) in para:
+        for run in para:
+            t, sz, col, bold = run[:4]
             r = p.add_run()
             r.text = t
             r.font.size = Pt(sz)
@@ -190,16 +193,19 @@ def txt(s, x, y, w, h, paras, align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP, check=
             r.font.color.rgb = col
             r.font.name = FONT
             set_ea(r)
+            if len(run) > 4 and run[4] is not None:
+                r._r.get_or_add_rPr().find(qn("a:latin")).addprevious(
+                    parse_xml(f'<a:highlight {nsdecls("a")}><a:srgbClr val="{run[4]}"/></a:highlight>'))
     if check:
         lines, max_pt = 0, 0
         for para in paras:
-            width = sum(est_w(t, sz) for (t, sz, _, _) in para)
+            width = sum(est_w(run[0], run[1]) for run in para)
             lines += max(1, math.ceil(width / max(w - 2 * inset, 0.1)))
-            max_pt = max(max_pt, *(sz for (_, sz, _, _) in para))
+            max_pt = max(max_pt, *(run[1] for run in para))
             if check is True and width > w - 2 * inset:
-                OVERFLOW.append(f"宽 {width:.2f} > {w - 2 * inset:.2f}in: {''.join(t for (t, _, _, _) in para)}")
+                OVERFLOW.append(f"宽 {width:.2f} > {w - 2 * inset:.2f}in: {''.join(run[0] for run in para)}")
         if lines * max_pt * 1.3 / 72 > h:
-            OVERFLOW.append(f"高 {lines} 行 > {h:.2f}in: {''.join(t for (t, _, _, _) in paras[0])[:40]}")
+            OVERFLOW.append(f"高 {lines} 行 > {h:.2f}in: {''.join(run[0] for run in paras[0])[:40]}")
     return tb
 
 
@@ -713,44 +719,49 @@ def page_roadmap():
 # (技术点, 状态, 是什么, 与现有工作的结合点)
 PLAN = [
     ("小型化", "运行库与生成代码更小", PRIM_DK, PRIM_TINT, [
-        ("DeduBB", "", "BOLT 的跨模块去重 Pass：内容相同、以 return 或尾调用结尾的基本块只留一份；AArch64 上在 BOLT 之上再减 4.22%",
-         "与 EJIT 多版本代码复用是同一思路：EJIT 在函数级，DeduBB 在基本块级"),
-        ("E-graph", "", "紧凑表示一个程序的全部等价形式，再按体积挑出最小的一种", ""),
-        ("Magellan", "", "用 AlphaEvolve 自动发现新的编译器优化启发式", ""),
-        ("LPO", "进行中", "用大语言模型发现编译器漏掉的窥孔优化，生成的 LLVM IR 序列用 Alive2 验证（ASPLOS 2026）", ""),
-        ("分支重排函数合并", "进行中", "块顺序不同、语义相同的函数，重排后合并成一份",
-         "放宽代表共享“最终 IR 完全一致”的要求，可提高共享率"),
-        ("Pass 协同优化", "进行中", "联合调整多个 Pass 的参数与顺序，追求整体体积最优",
-         "用于运行库裁剪和 JIT 流水线调优"),
+        ("DeduBB", "", "链接后基本块去重：用 save-and-jump 扩大可共享代码的范围，发现跨函数、跨模块的重复，并结合 profile 选择冷代码；论文在 Arm 和 x86 上报告缩减 1.55%–18.63%",
+         ""),
+        ("E-graph 内联", "", "把多个调用点的内联放在一起决定：单独内联一处可能增大代码，全部内联后原函数可删除，总尺寸反而下降；SPEC 上为 LLVM 基线的 95.34%",
+         "以“整组调用点内联后能否删除 callee”为决策单元"),
+        ("Magellan", "", "让 LLM 生成可执行的 C++ 决策逻辑，经进化搜索和参数调优改进 LLVM 的优化启发式；一个内部应用上，尺寸比 LLVM 人工启发式低 5.23%",
+         "以最终链接后的二进制为评价"),
+        ("LPO", "进行中", "从已优化的 LLVM IR 提取指令序列，让 LLM 提出改写，经编译检查、收益筛选和 Alive2 验证；发现 62 项被漏掉的窥孔优化",
+         "产出是可提交上游的新规则，LLM 不进入编译流程"),
+        ("分支重排函数合并", "进行中", "函数合并时允许重排分支，突破函数线性顺序的限制；论文给出按分支因子和嵌套深度设计的参数化算法",
+         "先筛选分支因子小、嵌套浅的候选函数"),
+        ("Pass 协同优化", "进行中", "先找出相互促进的 pass 组合，再用聚类和预测缩小搜索空间；十个数据集上 IR 指令数比 -Oz 平均少 7.5%",
+         "用于检查 LSR、内联、outlining 之间是促进还是抵消"),
     ]),
     ("性能", "同样的硬件上跑得更快", TEAL_DK, TEAL_TINT, [
-        ("EJIT", "已落地", "时间窗常量 + 运行时特化：把窗口内不变的数据变成编译期常量", ""),
-        ("ASIMD", "进行中", "ARM 高级 SIMD（NEON）向量化；JIT 流水线已开启 NEON", ""),
-        ("Unison / Integrated Code Generation", "", "用约束求解把指令选择、寄存器分配、指令调度合成一步求解", ""),
-        ("Equality Saturation", "", "在 e-graph 上一次施加全部重写规则，再按代价模型挑出最快的程序", ""),
-        ("Superoptimization", "进行中", "跳出常规优化流程的搜索式优化，直接寻找更优的指令序列", ""),
-        ("Polyhedral Compilation", "", "用多面体模型描述循环嵌套，做分块、融合、重排等变换",
+        ("EJIT", "已落地",
+         "感知运行时长期稳定配置，将动态参数转化为编译期常量，通过代码特化、常量传播和死代码消除，减少热路径指令开销", ""),
+        ("ASIMD", "进行中",
+         "面向函数调用构建 SIMD 版本，将标量函数调用转换为向量函数调用，突破传统循环向量化对函数调用的限制，提升数据并行处理能力", ""),
+        ("Unison / Integrated Code Generation", "",
+         "联合建模指令选择、寄存器分配与指令调度，通过约束求解实现多阶段协同优化，减少局部决策冲突，提升指令执行效率", ""),
+        ("Equality Saturation", "",
+         "利用 E-Graph 构建程序的等价表达空间，结合成本模型全局提取最优实现，突破传统局部 Rewrite Rule 的优化局限", ""),
+        ("Superoptimization", "进行中",
+         "在语义等价约束下搜索或合成更优 IR / 机器指令序列，自动发现传统编译优化规则难以覆盖的指令级优化机会", ""),
+        ("Polyhedral Compilation", "",
+         "将循环迭代空间与数据访问关系建模为整数多面体，自动进行循环分块、融合、交换及并行化，提升计算并行度与数据局部性",
          "热点循环嵌套可在 JIT 中按运行时维度选择变换"),
         ("PGO / FDO", "已落地", "用运行时剖析引导内联、基本块布局等优化",
          "EJIT 的三层 Tier 在线 PGO：T1 采样后发布 T2"),
     ]),
     ("AI for Compiler", "用学习模型替代手写启发式", AMBER_DK, AMBER_TINT, [
         ("MLGO", "进行中", "谷歌的 ML 引导优化框架，已并入 LLVM：用强化学习做内联和寄存器分配决策", ""),
-        ("CompileIQ", "", "NVIDIA 的编译器优化器：在 ptxas / nvcc 的编译搜索空间里为 kernel 搜索更优结果", ""),
-        ("Autoscheduler", "", "学习型自动调度：预测或搜索循环的调度方案（Halide / TVM 的 autoscheduler）", ""),
+        ("CompileIQ", "", "编译器优化器：在编译搜索空间里为 kernel 搜索更优结果", ""),
+        ("Autoscheduler", "", "学习型自动调优：预测或搜索循环的调度方案 autoscheduler", ""),
         ("DeepTune", "", "用深度网络预测优化决策（循环展开因子、异构映射），取代手写启发式", ""),
         ("AutoPhase", "", "用深度强化学习决定下一个执行哪个优化 Pass（FCCM 2019 / MLSys 2020）", ""),
         ("学习型代价模型", "进行中", "用模型预测一段代码的运行代价或优化收益，替代分析型代价模型",
          "可用于预测一次特化是否值得编译"),
     ]),
 ]
-PLAN_STEPS = [
-    "① 先把已有能力做深：EJIT 板端验收、向量化覆盖、代码共享率",
-    "② 再引入等价类方法：分支重排函数合并、E-graph 化简",
-    "③ 最后引入学习模型：从 Pass 排序与启发式搜索切入",
-]
 STATUS_STYLE = {"已落地": (GREEN, GREEN_TINT), "进行中": (AMBER_DK, AMBER_TINT)}
-LINE_H = 0.165   # 8.5pt 一行的高度
+LINE_H = 0.16      # 8.5pt 一行的高度
+PLAN_COL_W = (4.1, 4.3, 3.77)   # 三栏说明长短不一, 按需分配宽度
 
 
 def n_lines(text, pt, width):
@@ -760,39 +771,92 @@ def n_lines(text, pt, width):
 def page_plan():
     s = slide()
     header(s, "编译器的技术规划", "三个方向：小型化 · 性能 · AI for Compiler")
-    cw = (CW - 2 * 0.16) / 3
-    bottom = 0.0
-    for i, (title, goal, col, tint, items) in enumerate(PLAN):
-        x, y = M + i * (cw + 0.16), 1.2
+    x, bottom = M, 0.0
+    for (title, goal, col, tint, items), cw in zip(PLAN, PLAN_COL_W):
+        y = 1.2
         rect(s, x, y, cw, 0.46, tint)
         txt(s, x + 0.16, y, cw - 0.3, 0.46, [[(title, 12.5, col, True), ("    " + goal, 9, BODY, False)]],
             anchor=MSO_ANCHOR.MIDDLE, check=True)
         y += 0.58
         for (name, status, desc, tie) in items:
-            txt(s, x + 0.02, y, cw - 0.04, 0.24, [[("• ", 10, col, True), (name, 10.5, INK, True)]],
+            txt(s, x + 0.02, y, cw - 0.04, 0.23, [[("• ", 10, col, True), (name, 10.5, INK, True)]],
                 anchor=MSO_ANCHOR.MIDDLE, check=True, inset=0)
             if status:
                 sc, st = STATUS_STYLE[status]
-                pill(s, x + 0.02 + est_w("• ", 10) + est_w(name, 10.5) + 0.12, y + 0.015,
+                pill(s, x + 0.02 + est_w("• ", 10) + est_w(name, 10.5) + 0.12, y + 0.01,
                      [(status, 8, sc, True)], st, h=0.21, pad=0.08)
-            y += 0.25
+            y += 0.23
             for (text, tcol, lead) in [(desc, BODY, ""), (tie, col, "→ ")]:
                 if not text:
                     continue
                 n = n_lines(lead + text, 8.5, cw - 0.22)
                 txt(s, x + 0.17, y, cw - 0.2, n * LINE_H + 0.03, [[(lead + text, 8.5, tcol, False)]], inset=0)
-                y += n * LINE_H + 0.03
-            y += 0.09
+                y += n * LINE_H + 0.02
+            y += 0.05
         bottom = max(bottom, y)
-    by = 6.34
-    if bottom > by:
-        OVERFLOW.append(f"编译器技术规划页的栏内容底部 {bottom:.2f}in 超过 {by}in")
-    rect(s, M, by, CW, 0.5, PRIM_TINT)
-    rect(s, M, by, 0.055, 0.5, PRIMARY)
-    runs = [("推进思路   ", 9.5, PRIM_DK, True)]
-    for step in PLAN_STEPS:
-        runs.append((step + "      ", 8.5, BODY, False))
-    txt(s, M + 0.18, by, CW - 0.3, 0.5, [runs], anchor=MSO_ANCHOR.MIDDLE, check=True)
+        x += cw + 0.16
+    if bottom > 6.92:
+        OVERFLOW.append(f"编译器技术规划页的栏内容底部 {bottom:.2f}in 超过 6.92in")
+    footer(s)
+
+
+# ═══════════════════════════ 第 8 页: AI 时代的思考 ═══════════════════════════
+# (主题, 副标题, 说明, 说明或副标题里出现时要高亮的词)
+THINKING = [
+    ("研发组织变革", "从角色分工到任务驱动",
+     "打破传统专业角色分工边界，构建以任务为牵引、Agent 协同执行的人机协同研发模式，释放超级个体潜力，推动研发组织与协作流程变革。",
+     ["超级个体", "任务驱动", "Agent 协同"]),
+    ("知识体系重构", "从专家经验到 AI 可复用资产",
+     "推动编译器研发过程数字化、文档化，将架构设计、优化经验、调试方法和领域知识标准化、Skill 化，实现隐性知识显性化、专家能力可复用。",
+     ["知识沉淀", "Skill 化", "能力复用"]),
+    ("研发基础设施升级", "从面向人工到面向 Agent",
+     "构建 Agent 友好的编译器研发基础设施，打通代码仓、构建系统、测试平台、性能分析和知识库，支持 Agent 高效访问、执行和反馈，形成研发自动化闭环。",
+     ["Agent Native", "工具链", "研发平台"]),
+    ("编译优化智能化", "从规则驱动到 AI 驱动",
+     "探索机器学习、强化学习和大模型在内联、向量化、指令选择、寄存器分配等环节的应用，推动编译优化从专家经验和静态规则向数据驱动、智能决策演进。",
+     ["MLGO", "AI 优化决策", "智能编译"]),
+    ("技术创新自主化", "从人工调优到自主探索",
+     "利用 Agent 自主分析热点、识别瓶颈、生成优化方案、编译测试和性能验证，结合业务特征与硬件架构，探索 EJIT、ASIMD 等技术的智能化优化，突破传统编译优化边界。",
+     []),
+]
+THINKING_JUDGEMENT = "AI 不仅改变编译器的研发工具，更将重构编译器研发的组织模式、知识体系和技术创新范式。"
+
+
+def hl_runs(text, terms, size, color, bold):
+    """把 text 按关键词拆成若干 run; 命中的关键词加粗并带高亮底色。"""
+    runs, pos = [], 0
+    if terms:
+        words = sorted(terms, key=len, reverse=True)
+        pattern = "|".join(r"\s*".join(map(re.escape, w.split(" "))) for w in words)
+        for m in re.finditer(pattern, text):
+            if m.start() > pos:
+                runs.append((text[pos:m.start()], size, color, bold))
+            runs.append((m.group(), size, color, True, HIGHLIGHT))
+            pos = m.end()
+    if pos < len(text):
+        runs.append((text[pos:], size, color, bold))
+    return runs
+
+
+def page_thinking():
+    s = slide()
+    header(s, "AI 时代：编译器研发模式与技术创新的思考",
+           "研发组织 · 知识体系 · 研发基础设施 · 编译优化 · 技术创新")
+    rrect(s, M, 1.16, CW, 0.5, PRIM_TINT, line=None, radius=0.3)
+    txt(s, M, 1.16, CW, 0.5, [[("核心判断：", 11.5, PRIM_DK, True), (THINKING_JUDGEMENT, 11.5, INK, True)]],
+        align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, check=True)
+    y, rh = 1.8, 0.96
+    for i, (title, sub, desc, terms) in enumerate(THINKING):
+        card(s, M, y, CW, rh)
+        rrect(s, M + 0.18, y + 0.23, 0.5, 0.5, PRIM_TINT, line=None, radius=0.2)
+        txt(s, M + 0.18, y + 0.23, 0.5, 0.5, [[(f"{i + 1:02d}", 14, PRIM_DK, True)]],
+            align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
+        txt(s, M + 0.84, y + 0.09, CW - 1.0, 0.3,
+            [[(title, 13, INK, True)] + hl_runs("：" + sub, terms, 12, PRIM_DK, True)],
+            anchor=MSO_ANCHOR.MIDDLE, check=True)
+        txt(s, M + 0.84, y + 0.42, CW - 1.0, 0.46, [hl_runs(desc, terms, 9.5, BODY, False)],
+            check="multi", inset=0)
+        y += rh + 0.08
     footer(s)
 
 
@@ -822,6 +886,7 @@ def main():
     page_data()
     page_roadmap()
     page_plan()
+    page_thinking()
     out = REPO_ROOT / "jit_design_doc" / f"EJIT进展_{DECK_TAG}.pptx"
     prs.save(out)
     print("已生成:", out)
