@@ -330,7 +330,7 @@ LAYERS = [
     ("异步编译调度 · Taskpool + 在线 PGO", None, [(None, [
         C(18, "纯异步调度"), C(19, "跨核共享 worker"), C(20, "无锁队列 + 去重 + 分桶"),
         C(21, "三层 Tier 在线 PGO"), C(22, "Value Profiling"),
-        C(29, "代表采样 + T2 共享 ★", PEND, True), C(30, "保留维度 + 版本哈希", PEND, True),
+        C(29, "代表采样 + T2 共享 ★", new=True), C(30, "保留维度 + 版本哈希", new=True),
         C(31, "选择性多版本特化", PEND, True)])], None),
     ("横切支柱", None, [(None, [
         C(23, "稠密槽注册表"), C(24, "SRE 平台抽象"), C(25, "并发原语"), C(26, "诊断观测"),
@@ -475,8 +475,8 @@ ITEMS = [
     (20, "无锁队列 + 去重 + 分桶缓存", "taskpool", OK, "Vyukov MPSC; 32 桶隔离 rehash; 缓存命中查询 9.0 ns, 深槽位 −36%", False),
     (21, "三层 Tier 在线 PGO", "taskpool", OK, "T1 插桩采样 64 次 → T2 PGOUse 批量发布; 12.17 计数分片 + 可配置采样间隔(#287)", False),
     (22, "Value Profiling 带护栏特化", "taskpool", OK, "8.14 三类 site(indirect-call / memop / loop-bound)采集 + Tier-2 guard 热路径", False),
-    (29, "代表采样 + 精确 T2 共享 ★", "taskpool", PEND, "同组多 cell 共用一次代表 T1 采样, 最终 IR 与绑定精确比较后共享物理 T2; 12.17 合入 spec5(#287)", True),
-    (30, "保留维度 + 版本哈希 + 字段折叠", "taskpool", PEND, "保留 cell/TRP 实参, 等值字段折叠; 稳定根 / 等价地址选择 / 配置访问器可折; 12.08 服务器验证", True),
+    (29, "代表采样 + 精确 T2 共享 ★", "taskpool", OK, "同组多 cell 共用一次代表 T1 采样, 最终 IR 与绑定精确比较后共享物理 T2; 12.17 合入 spec5(#287)", True),
+    (30, "保留维度 + 版本哈希 + 字段折叠", "taskpool", OK, "保留 cell/TRP 实参, 等值字段折叠; 稳定根 / 等价地址选择 / 配置访问器可折; 12.08 服务器验证", True),
     (31, "选择性多版本特化", "taskpool", PEND, "名单入口走传统多版本特化, 其余入口走保留维度 + 代表共享; 不改初始化 API 与 AOT wrapper", True),
     (23, "稠密槽注册表管理", "横切", OK, "注册期单线程分配稠密槽; 强制静态注册映射 + 注册指纹 follow-up(8.31)", False),
     (24, "SRE 平台抽象层", "横切", OK, "头抽象 + 链接择一; enable_rw / enable_ex / split_2m_to_4k 已接入", False),
@@ -527,7 +527,7 @@ def page_table(part, items, subtitle):
     x += pill(s, x, y, [(PEND + " 已合入 · 板端验收中", 9, AMBER_DK, True)], AMBER_TINT, h=0.26) + 0.1
     x += chip(s, x, y, [("本期新增", 9, TEAL_DK, True)], fill=TEAL_TINT, line=None) + 0.1
     txt(s, x, y, CW - (x - M), 0.26, [[("★ 核心价值", 9, PRIM_DK, True),
-                                       ("    状态依据：已合并 PR 与设计文档中的验证记录", 8.5, MUTED, False)]],
+                                       ("    状态依据：已合并 PR 与验收情况", 8.5, MUTED, False)]],
         anchor=MSO_ANCHOR.MIDDLE, check=True, inset=0)
     footer(s)
 
@@ -542,7 +542,7 @@ DATA_COLS = [
         ("38 / 99", "入口未能共享代码",
          "36 个因含已定义数据、2 个因内联汇编而独立生成——这是共享的适用边界。"),
     ]),
-    ("AArch64 服务器 · Neoverse-N2（合成用例）", TEAL_DK, TEAL_TINT, [
+    ("AArch64 服务器（合成用例）", TEAL_DK, TEAL_TINT, [
         ("4680 → 131", "逻辑 T2 版本 → 代表采样会话",
          "130 个入口 × 6 cell × 6 TRP 的混合压力：T1 采样编译由每版本一次降为每组一次（−97%）。"),
         ("12 / 16", "保留维度与普通特化机器码一致",
@@ -562,7 +562,7 @@ DATA_COLS = [
 
 
 HEADLINE = ("无线 L2 NR 典型 benchmark", "通过 EJIT 运行时特化、异步编译等关键技术突破",
-            [("20.2%", "单小区：小型调度核 CPU 性能提升"), ("13.5%", "多小区：性能提升")])
+            [("20.2%", "单小区：调度核性能提升"), ("13.5%", "多小区：调度核性能提升")])
 
 
 def page_data():
@@ -621,14 +621,14 @@ def page_data():
 
 
 # ═══════════════════════════ 第 6 页: 后续工作规划 ═══════════════════════════
-REVIEW = [  # 上期(2026.09)规划 12 项的完成情况
+REVIEW = [  # 上期(2026.09)规划的完成情况
     (OK, "特化面扩展"), (OK, "诊断完善"), (OK, "裁剪体积"), (OK, "spec4 → spec5"),
-    (PEND, "压测长稳"), (PEND, "收益基线"), (PEND, "PGO go/no-go"), (PEND, "Benchmark 体系"),
-    (PEND, "平台固化"), (TODO, "PMU 实测"), (TODO, "安全护栏"), (TODO, "论文 / 专利"),
+    (PEND, "压测长稳"), (PEND, "Benchmark 体系"), (PEND, "平台固化"),
+    (TODO, "PMU 实测"), (TODO, "安全护栏"), (TODO, "论文 / 专利"),
 ]
 PHASES = [
     ("近期：板端验收与收益量化", "1–2 月", TEAL_DK, TEAL, [
-        ("板端验收", "代表共享 / 选择性多版本在业务负载上的正确性与前后对比"),
+        ("板端验收", "选择性多版本特化在业务负载上的正确性与前后对比"),
         ("PMU 实测", "I-cache / D-cache refill 率与分支预测基线上板采集"),
         ("收益量化", "关闭保留模式与普通特化的差距（动态下标等 4 个未一致模式）"),
         ("合并率度量", "比较各成员 T2 的折叠站点序列，为多小区代码合一定投入"),
@@ -663,16 +663,18 @@ def page_roadmap():
         align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, check=True)
 
     y = 1.76
-    txt(s, M, y, 1.25, 0.62, [[("上期规划回顾", 10.5, INK, True)], [("2026.09 规划 12 项", 8, MUTED, False)]],
+    txt(s, M, y, 1.25, 0.62, [[("上期规划回顾", 10.5, INK, True)], [(f"2026.09 规划 {len(REVIEW)} 项", 8, MUTED, False)]],
         anchor=MSO_ANCHOR.MIDDLE, check="multi", inset=0)
+    n_done, n_doing = sum(st == OK for st, _ in REVIEW), sum(st == PEND for st, _ in REVIEW)
     groups = [[(st + " ", 9, ST_COLOR[st], True), (name, 8.5, MUTED if st == TODO else BODY, False)]
               for (st, name) in REVIEW]
     rows = flow(s, M + 1.3, y + 0.02, 8.95, groups, pitch=0.33, h=0.27)
     sx = M + 10.4
     rect(s, sx, y + 0.02, 13.333 - M - sx, 0.58, GREEN_TINT)
     txt(s, sx, y + 0.02, 13.333 - M - sx, 0.58,
-        [[("4", 15, GREEN, True), (" 已完成    ", 8.5, BODY, False), ("5", 15, AMBER, True),
-          (" 进行中    ", 8.5, BODY, False), ("3", 15, MUTED, True), (" 未启动", 8.5, BODY, False)]],
+        [[(str(n_done), 15, GREEN, True), (" 已完成    ", 8.5, BODY, False), (str(n_doing), 15, AMBER, True),
+          (" 进行中    ", 8.5, BODY, False), (str(len(REVIEW) - n_done - n_doing), 15, MUTED, True),
+          (" 未启动", 8.5, BODY, False)]],
         align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, inset=0, check=True)
 
     y0 = y + 0.02 + 0.33 * (rows - 1) + 0.27 + 0.2
@@ -715,10 +717,10 @@ PLAN = [
          "与 EJIT 多版本代码复用是同一思路：EJIT 在函数级，DeduBB 在基本块级"),
         ("E-graph", "", "紧凑表示一个程序的全部等价形式，再按体积挑出最小的一种", ""),
         ("Magellan", "", "用 AlphaEvolve 自动发现新的编译器优化启发式", ""),
-        ("LPO", "", "用大语言模型发现编译器漏掉的窥孔优化，生成的 LLVM IR 序列用 Alive2 验证（ASPLOS 2026）", ""),
-        ("分支重排函数合并", "", "块顺序不同、语义相同的函数，重排后合并成一份",
+        ("LPO", "进行中", "用大语言模型发现编译器漏掉的窥孔优化，生成的 LLVM IR 序列用 Alive2 验证（ASPLOS 2026）", ""),
+        ("分支重排函数合并", "进行中", "块顺序不同、语义相同的函数，重排后合并成一份",
          "放宽代表共享“最终 IR 完全一致”的要求，可提高共享率"),
-        ("Pass 协同优化", "", "联合调整多个 Pass 的参数与顺序，追求整体体积最优",
+        ("Pass 协同优化", "进行中", "联合调整多个 Pass 的参数与顺序，追求整体体积最优",
          "用于运行库裁剪和 JIT 流水线调优"),
     ]),
     ("性能", "同样的硬件上跑得更快", TEAL_DK, TEAL_TINT, [
@@ -726,16 +728,20 @@ PLAN = [
         ("ASIMD", "进行中", "ARM 高级 SIMD（NEON）向量化；JIT 流水线已开启 NEON", ""),
         ("Unison / Integrated Code Generation", "", "用约束求解把指令选择、寄存器分配、指令调度合成一步求解", ""),
         ("Equality Saturation", "", "在 e-graph 上一次施加全部重写规则，再按代价模型挑出最快的程序", ""),
-        ("Superoptimization", "", "跳出常规优化流程的搜索式优化，直接寻找更优的指令序列", ""),
+        ("Superoptimization", "进行中", "跳出常规优化流程的搜索式优化，直接寻找更优的指令序列", ""),
         ("Polyhedral Compilation", "", "用多面体模型描述循环嵌套，做分块、融合、重排等变换",
          "热点循环嵌套可在 JIT 中按运行时维度选择变换"),
+        ("PGO / FDO", "已落地", "用运行时剖析引导内联、基本块布局等优化",
+         "EJIT 的三层 Tier 在线 PGO：T1 采样后发布 T2"),
     ]),
     ("AI for Compiler", "用学习模型替代手写启发式", AMBER_DK, AMBER_TINT, [
-        ("MLGO", "", "谷歌的 ML 引导优化框架，已并入 LLVM：用强化学习做内联和寄存器分配决策", ""),
+        ("MLGO", "进行中", "谷歌的 ML 引导优化框架，已并入 LLVM：用强化学习做内联和寄存器分配决策", ""),
         ("CompileIQ", "", "NVIDIA 的编译器优化器：在 ptxas / nvcc 的编译搜索空间里为 kernel 搜索更优结果", ""),
         ("Autoscheduler", "", "学习型自动调度：预测或搜索循环的调度方案（Halide / TVM 的 autoscheduler）", ""),
         ("DeepTune", "", "用深度网络预测优化决策（循环展开因子、异构映射），取代手写启发式", ""),
         ("AutoPhase", "", "用深度强化学习决定下一个执行哪个优化 Pass（FCCM 2019 / MLSys 2020）", ""),
+        ("学习型代价模型", "进行中", "用模型预测一段代码的运行代价或优化收益，替代分析型代价模型",
+         "可用于预测一次特化是否值得编译"),
     ]),
 ]
 PLAN_STEPS = [
