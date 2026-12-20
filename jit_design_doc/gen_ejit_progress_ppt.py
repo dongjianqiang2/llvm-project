@@ -872,29 +872,20 @@ PLACEHOLDER = RGBColor(0xAE, 0xB8, 0xC4)
 
 def page_product_lines():
     s = slide()
-    header(s, "毕昇 / HCC 编译器在各产品线的小型化与性能优化进展",
+    header(s, "毕昇 / HCC 编译器在各产品线竞争力进展及成果",
            "2026 年 · 按产品线汇总，事项与进展待补充")
-    name_w, x0 = 2.0, M + 2.0
-    cw = (CW - name_w) / 4
-    txt(s, M, 1.16, name_w, 0.32, [[("产品线", 10.5, INK, True)]], anchor=MSO_ANCHOR.MIDDLE, check=True)
-    for (title, col, tint, c0) in [("小型化", PRIM_DK, PRIM_TINT, 0), ("性能优化", TEAL_DK, TEAL_TINT, 2)]:
-        rect(s, x0 + c0 * cw, 1.16, 2 * cw - 0.06, 0.32, tint)
-        txt(s, x0 + c0 * cw, 1.16, 2 * cw - 0.06, 0.32, [[(title, 10.5, col, True)]],
+    gap = 0.12
+    cw = (CW - gap * (len(PRODUCT_LINES) - 1)) / len(PRODUCT_LINES)
+    top, bottom = 1.16, 6.9
+    for i, (name, icon) in enumerate(PRODUCT_LINES):
+        x = M + i * (cw + gap)
+        rect(s, x, top, cw, bottom - top, WHITE, line=BORDER, line_w=0.6)
+        rect(s, x, top, cw, 1.28, PRIM_TINT)
+        txt(s, x, top + 0.1, cw, 0.3, [[(name, 13, INK, True)]],
             align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, check=True)
-    for c, label in enumerate(["事项", "进展", "事项", "进展"]):
-        txt(s, x0 + c * cw, 1.5, cw, 0.26, [[(label, 9, BODY, True)]],
-            align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, check=True)
-    y, rh = 1.84, 0.66
-    for (name, icon) in PRODUCT_LINES:
-        rect(s, M, y, CW, rh, WHITE, line=BORDER, line_w=0.6)
-        oval(s, M + 0.22, y + 0.08, 0.5, PRIM_TINT)
-        s.shapes.add_picture(str(ICON_DIR / f"{icon}.png"), I(M + 0.32), I(y + 0.18), I(0.3), I(0.3))
-        txt(s, M + 0.88, y, name_w - 1.0, rh, [[(name, 13, INK, True)]], anchor=MSO_ANCHOR.MIDDLE, check=True)
-        for c in range(4):
-            rect(s, x0 + c * cw, y + 0.1, 0.01, rh - 0.2, BORDER)
-            txt(s, x0 + c * cw + 0.14, y, cw - 0.28, rh, [[("待补充", 9, PLACEHOLDER, False)]],
-                anchor=MSO_ANCHOR.MIDDLE)
-        y += rh + 0.05
+        oval(s, x + cw / 2 - 0.32, top + 0.5, 0.64, WHITE)
+        s.shapes.add_picture(str(ICON_DIR / f"{icon}.png"), I(x + cw / 2 - 0.21), I(top + 0.61), I(0.42), I(0.42))
+        txt(s, x + 0.14, top + 1.38, cw - 0.28, 0.3, [[("待补充", 9, PLACEHOLDER, False)]], check=True)
     footer(s)
 
 
