@@ -889,6 +889,26 @@ def page_product_lines():
     footer(s)
 
 
+# ═══════════════════════════ 第 10 页: 其他事务 ═══════════════════════════
+MISC_SECTIONS = [("其他公共事务", PRIM_DK, PRIM_TINT), ("荣誉", TEAL_DK, TEAL_TINT)]
+
+
+def page_misc():
+    s = slide()
+    header(s, "其他事务", "其他公共事务 · 荣誉 · 内容待补充")
+    gap = 0.16
+    cw = (CW - gap) / len(MISC_SECTIONS)
+    top, bottom = 1.16, 6.9
+    for i, (title, col, tint) in enumerate(MISC_SECTIONS):
+        x = M + i * (cw + gap)
+        rect(s, x, top, cw, bottom - top, WHITE, line=BORDER, line_w=0.6)
+        rect(s, x, top, cw, 0.46, tint)
+        txt(s, x, top, cw, 0.46, [[(title, 12.5, col, True)]],
+            align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, check=True)
+        txt(s, x + 0.2, top + 0.6, cw - 0.4, 0.3, [[("待补充", 9, PLACEHOLDER, False)]], check=True)
+    footer(s)
+
+
 def page_cover():
     s = slide()
     oval(s, 9.1, 2.9, 5.6, PRIM_TINT)
@@ -917,6 +937,7 @@ def main():
     page_roadmap()
     page_plan()
     page_thinking()
+    page_misc()
     out = REPO_ROOT / "jit_design_doc" / f"EJIT进展_{DECK_TAG}.pptx"
     prs.save(out)
     print("已生成:", out)
