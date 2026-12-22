@@ -8,6 +8,12 @@
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
 #include "llvm/ADT/APInt.h"
 
+#ifdef EJIT_DSAN
+namespace llvm::ejit {
+struct EJitDsanCapture;
+}
+#endif
+
 namespace llvm::ejit::fieldfold {
 bool isStaticPeriodRoot(const GlobalVariable &GV, const GVPeriodInfo &Info);
 
@@ -29,6 +35,14 @@ bool matchesFlattenedPreservedArrayRow(
 
 inline constexpr unsigned kMaxPhiWitnesses = 16;
 inline constexpr unsigned kMaxPhiWitnessNodes = 64;
+
+/// The global and (for pointer roots) pointee base a period_const fold read,
+/// reported back to the caller so it can attribute the folded value to its
+/// shared-memory source.
+struct FoldSource {
+  const GlobalVariable *global = nullptr;
+  uintptr_t pointee = 0;
+};
 
 Function *getDirectCallee(CallBase &CB);
 
@@ -75,13 +89,15 @@ const uint8_t *findPeriodAbsoluteAddress(
     LoadInst *LI, const Function &F, const GVPeriodMap &gvMap,
     const PeriodConstOffsetMap &periodConstFieldMap, PeriodArrayRegistry &reg,
     const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
-    const PreservedPointerWitness *Witness = nullptr);
+    const PreservedPointerWitness *Witness = nullptr,
+    FoldSource *Source = nullptr);
 
 Constant *tryReplacePeriodAbsoluteAddress(
     LoadInst *LI, const Function &F, const GVPeriodMap &gvMap,
     const PeriodConstOffsetMap &periodConstFieldMap, PeriodArrayRegistry &reg,
     const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
-    const PreservedPointerWitness *Witness = nullptr);
+    const PreservedPointerWitness *Witness = nullptr,
+    FoldSource *Source = nullptr);
 
 Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
                                        uint64_t Offset, Type *Ty,
@@ -124,11 +140,24 @@ Constant *tryReplacePhiWitness(
     LoadInst *LI, const GVPeriodMap &Globals, const PeriodConstOffsetMap &Fields,
     PeriodArrayRegistry &Registry, const DataLayout &DL,
     const EJitFreeDimAssumptions &Assumed,
-    const StringMap<uint8_t> *LocalPeriods);
+    const StringMap<uint8_t> *LocalPeriods, FoldSource *Source = nullptr,
+    EJitFreeDimAssumptions *EffAssumed = nullptr);
 
 void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
                               PeriodArrayRegistry &reg, const DataLayout &DL,
                               const EJitFreeDimAssumptions &Assumed);
+
+#ifdef EJIT_DSAN
+void captureDsan(EJitDsanCapture &Capture, LoadInst &LI, Constant *Frozen,
+                 FoldSource Source, bool Absolute,
+                 const GVPeriodMap &Periods, PeriodArrayRegistry &Reg,
+                 const DataLayout &DL, const EJitFreeDimAssumptions &Assumed);
+void captureBoundDsan(EJitDsanCapture &Capture, LoadInst &LI,
+                      Constant *Frozen, const uint8_t *Data, uint32_t DataSize,
+                      StringRef PeriodName, const AssumedArgMap &BoundArguments,
+                      const DataLayout &DL,
+                      const EJitFreeDimAssumptions &Assumed);
+#endif
 } // namespace llvm::ejit::fieldfold
 
 #endif

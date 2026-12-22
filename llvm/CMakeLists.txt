@@ -740,6 +740,25 @@ if(EJIT_SRE_CODE_POOL AND EJIT_FIXED_CODE_POOL)
                  "(size is __ejit_code_end - __ejit_code_start from the linker script's .text.ejit block)")
 endif()
 
+# Pin the online-PGO Tier-1 (far) code pool to the back slice of the same fixed
+# .text.ejit region instead of dynamic SRE_MemDbgAlloc, removing the PGO
+# deployment's dependency on a dynamic debug partition. The region is split
+# half/half (2MiB granularity): near (Baseline/Tier-2) carves front-to-back,
+# far (Tier-1) carves back-to-front, so the two tiers never share a pool.
+# Tier-1 semantics (immediate seal/publish) are unchanged; far-slice
+# exhaustion is a clean compile failure for that function (falls back to
+# AOT), never a fallback to dynamic.
+option(EJIT_FIXED_CODE_POOL_FOR_T1
+  "Pin the online-PGO Tier-1 (far) code pool to the back slice of the fixed .text.ejit region (requires EJIT_FIXED_CODE_POOL)" OFF)
+if(EJIT_FIXED_CODE_POOL_FOR_T1)
+  if(NOT EJIT_SRE_CODE_POOL OR NOT EJIT_FIXED_CODE_POOL)
+    message(FATAL_ERROR
+      "EJIT_FIXED_CODE_POOL_FOR_T1 requires EJIT_SRE_CODE_POOL=ON and EJIT_FIXED_CODE_POOL=ON")
+  endif()
+  message(STATUS "EmbeddedJIT: Tier-1 far code pool pinned to the .text.ejit back slice "
+                 "(near/far half split, 2MiB granularity)")
+endif()
+
 #===-- EmbeddedJIT per-function inline cache (multi-version) -------------===#
 # EJIT_ICACHE_DIM_SIZE: the per-dimension bound D of the per-function
 # @__ejit_icache_fn_<name> [D]^numDims inline-cache array. MUST be a power of 2
@@ -952,6 +971,95 @@ endif()
 #   -DEJIT_SHARED_SECTION_ATTR=__attribute__((section(\".ejit_shared\")))
 set(EJIT_SHARED_SECTION_ATTR "" CACHE STRING
   "Attribute placing the shared taskpool state into inter-core shared memory")
+option(EJIT_DSAN
+  "Build the EJIT Drift Sanitizer for period_const and bound_ptr annotations" OFF)
+# Scan pacing (LLVMEJIT target definitions; see EJitDsan.h). The
+# interval between two probe slices is EJIT_DSAN_IDLE_TICKS worker
+# idle rounds; each idle round already costs one platform tick (SRE_TaskDelay
+# via the injected idle hook), so the two-check interval in ticks equals this
+# value plus poll overhead. Product clock: 1 tick ~ 1 ms, so the default is
+# one probe slice every ~5 seconds.
+set(EJIT_DSAN_IDLE_TICKS "5000" CACHE STRING
+  "Verifier: run one probe slice every Nth worker idle round (>= 1)")
+set(EJIT_DSAN_STEP_BUDGET "32" CACHE STRING
+  "Verifier: max probe/retirement steps per idle slice (>= 1)")
+# Inside one slice, yield one platform tick every Nth step so a print-heavy
+# dump or a large step budget cannot starve the worker's watchdog heartbeat
+# (>= 1 keeps this on; 0 disables, host-only builds).
+set(EJIT_DSAN_YIELD_EVERY "8" CACHE STRING
+  "Verifier: yield one platform tick every Nth step inside a slice (>=1; 0 disables)")
+# Global budgets across all tracked versions (watch = one folded-load site
+# with its residue addresses). Overrun trims the NEWEST capture and counts
+# into `dropped`; the dump stats line reports watches=<n>/<cap> with a FULL
+# marker once the budget is exhausted.
+set(EJIT_DSAN_MAX_WATCHES "81920" CACHE STRING
+  "Verifier: global watch budget across all tracked versions (>= 1)")
+set(EJIT_DSAN_MAX_VERSIONS "1024" CACHE STRING
+  "Verifier: max simultaneous tracked specializations, pending+live (>= 1)")
+# Entry-scan scheduling (EJitDsanState.h): one scheduling cell per core, one
+# function slot active per core at a time; a core skips
+# EJIT_DSAN_SCAN_INTERVAL calls between two scans of the active function and
+# hands the slot over after EJIT_DSAN_SCANS_PER_FUNCTION scans. Sites are
+# monotonic in v1 (retirement does not reclaim them); a full budget drops the
+# newest capture with a discoverable log.
+set(EJIT_DSAN_SCAN_INTERVAL "6400" CACHE STRING
+  "DSAN entry scan: calls a core skips between two scans (>= 0, <= 65535; 0 = scan every call)")
+set(EJIT_DSAN_SCANS_PER_FUNCTION "128" CACHE STRING
+  "DSAN entry scan: scans a core serves a function before moving to the next (>= 1, <= 65535)")
+set(EJIT_DSAN_WATCHDOG_CALLS "50000" CACHE STRING
+  "DSAN entry scan: bounced calls without a scan before a forced rotation (>= 0; 0 = off)")
+set(EJIT_DSAN_MAX_SLOTS "192" CACHE STRING
+  "DSAN entry check: rotation function-slot table capacity (>= 1)")
+set(EJIT_DSAN_MAX_CORES "64" CACHE STRING
+  "DSAN entry check: per-core rotation cell capacity (>= 1, <= 256)")
+set(EJIT_DSAN_MAX_SITES "20000" CACHE STRING
+  "DSAN entry check: emitted-site budget, monotonic per boot (>= 1)")
+set(EJIT_DSAN_MAX_FULLSITES "4096" CACHE STRING
+  "DSAN full-scope drift watch: registered field-instance budget, merged per boot, dedup by address (>= 1)")
+if(EJIT_DSAN)
+  if(NOT EJIT_DIAG_ENABLE)
+    message(FATAL_ERROR
+      "EJIT_DSAN requires diagnostics (EJIT_DIAG_ENABLE=ON)")
+  endif()
+  ejit_require_numeric(EJIT_DSAN_IDLE_TICKS)
+  ejit_require_numeric(EJIT_DSAN_STEP_BUDGET)
+  ejit_require_numeric(EJIT_DSAN_YIELD_EVERY)
+  ejit_require_numeric(EJIT_DSAN_MAX_WATCHES)
+  ejit_require_numeric(EJIT_DSAN_MAX_VERSIONS)
+  ejit_require_numeric(EJIT_DSAN_SCAN_INTERVAL)
+  ejit_require_numeric(EJIT_DSAN_SCANS_PER_FUNCTION)
+  ejit_require_numeric(EJIT_DSAN_WATCHDOG_CALLS)
+  ejit_require_numeric(EJIT_DSAN_MAX_SLOTS)
+  ejit_require_numeric(EJIT_DSAN_MAX_CORES)
+  ejit_require_numeric(EJIT_DSAN_MAX_SITES)
+  ejit_require_numeric(EJIT_DSAN_MAX_FULLSITES)
+  if(EJIT_DSAN_IDLE_TICKS LESS 1 OR
+     EJIT_DSAN_STEP_BUDGET LESS 1 OR
+     EJIT_DSAN_YIELD_EVERY LESS 0 OR
+     EJIT_DSAN_MAX_WATCHES LESS 1 OR
+     EJIT_DSAN_MAX_VERSIONS LESS 1 OR
+     EJIT_DSAN_SCAN_INTERVAL LESS 0 OR
+     EJIT_DSAN_SCAN_INTERVAL GREATER 65535 OR
+     EJIT_DSAN_SCANS_PER_FUNCTION LESS 1 OR
+     EJIT_DSAN_SCANS_PER_FUNCTION GREATER 65535 OR
+     EJIT_DSAN_WATCHDOG_CALLS LESS 0 OR
+     EJIT_DSAN_WATCHDOG_CALLS GREATER 4294967295 OR
+     EJIT_DSAN_MAX_SLOTS LESS 1 OR
+     EJIT_DSAN_MAX_SLOTS GREATER 256 OR
+     EJIT_DSAN_MAX_CORES LESS 1 OR
+     EJIT_DSAN_MAX_CORES GREATER 256 OR
+     EJIT_DSAN_MAX_SITES LESS 1 OR
+     EJIT_DSAN_MAX_FULLSITES LESS 1)
+    message(FATAL_ERROR
+      "EJIT_DSAN_IDLE_TICKS/STEP_BUDGET/MAX_WATCHES/MAX_VERSIONS/"
+      "SCANS_PER_FUNCTION/MAX_SLOTS/MAX_SITES/MAX_FULLSITES must be >= 1, "
+      "EJIT_DSAN_YIELD_EVERY >= 0, EJIT_DSAN_SCAN_INTERVAL in [0, 65535], "
+      "EJIT_DSAN_WATCHDOG_CALLS in [0, 4294967295], "
+      "EJIT_DSAN_MAX_SLOTS in [1, 256] (EJitDsanSite::slot is uint8_t), "
+      "and EJIT_DSAN_MAX_CORES in [1, 256]")
+  endif()
+  add_definitions(-DEJIT_DSAN)
+endif()
 # FUNC_SLOTS is the gIcacheSlots[] capacity; any funcIndex >= FUNC_SLOTS has
 # its icacheFill silently dropped and the wrapper's inline probe misses
 # forever (every call falls through to MissFn -> tryCacheHit -> cacheHits++).

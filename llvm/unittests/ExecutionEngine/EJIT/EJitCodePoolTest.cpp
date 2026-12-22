@@ -839,6 +839,201 @@ TEST(EJitCodePoolFixed, PermissionRangeCannotCrossPoolBoundary) {
   EXPECT_EQ(M.SealCalls, 0u);
 }
 
+// ---- Fixed-region near/far split (EJIT_FIXED_CODE_POOL_FOR_T1) ----
+// splitEjitFixedRegion decides how the .text.ejit region is partitioned
+// between the near (Baseline/Tier-2) and far (online-PGO Tier-1) pools. Pure
+// math; small geometry (Align=256), scale-invariant.
+
+TEST(EJitCodePoolFixedSplit, DefaultHalfSplitsEvenRegion) {
+  auto S = splitEjitFixedRegion(1024, 2048, 256, 256);
+  EXPECT_EQ(S.Result, EJitFixedSplitResult::Engaged);
+  EXPECT_EQ(S.NearBase, 1024u);
+  EXPECT_EQ(S.NearSize, 512u);
+  EXPECT_EQ(S.FarBase, 1536u);
+  EXPECT_EQ(S.FarSize, 512u);
+}
+
+TEST(EJitCodePoolFixedSplit, DefaultHalfRoundsDownToGranularity) {
+  // usable=1280: half=640 rounds down to 512; far takes the remainder.
+  auto S = splitEjitFixedRegion(0, 1280, 256, 256);
+  EXPECT_EQ(S.Result, EJitFixedSplitResult::Engaged);
+  EXPECT_EQ(S.NearSize, 512u);
+  EXPECT_EQ(S.FarBase, 512u);
+  EXPECT_EQ(S.FarSize, 768u);
+  EXPECT_EQ(S.NearSize + S.FarSize, 1280u);
+}
+
+TEST(EJitCodePoolFixedSplit, DefaultNotEngagedBelowTwoPools) {
+  // usable=511: 511/2 < 256 -> the split refuses to starve either slice.
+  EXPECT_EQ(splitEjitFixedRegion(0, 511, 256, 256).Result,
+            EJitFixedSplitResult::NotEngaged);
+  // Exactly one pool: 256/2 < 256.
+  EXPECT_EQ(splitEjitFixedRegion(0, 256, 256, 256).Result,
+            EJitFixedSplitResult::NotEngaged);
+  // PoolSize not a multiple of Align: the never-starve guarantee needs this.
+  EXPECT_EQ(splitEjitFixedRegion(0, 1024, 300, 256).Result,
+            EJitFixedSplitResult::NotEngaged);
+}
+
+TEST(EJitCodePoolFixedSplit, DefaultNeverStarvesASlice) {
+  for (uintptr_t Usable : {1024, 1279, 1536, 2048}) {
+    auto S = splitEjitFixedRegion(4096, 4096 + Usable, 512, 256);
+    ASSERT_EQ(S.Result, EJitFixedSplitResult::Engaged);
+    EXPECT_GE(S.NearSize, 512u);
+    EXPECT_GE(S.FarSize, 512u);
+    EXPECT_EQ(S.NearBase + S.NearSize, S.FarBase);
+    EXPECT_EQ(S.NearSize + S.FarSize, Usable);
+  }
+}
+
+TEST(EJitCodePoolFixedSplit, DegenerateInputsAreNotEngaged) {
+  EXPECT_EQ(splitEjitFixedRegion(0, 0, 256, 256).Result,
+            EJitFixedSplitResult::NotEngaged);
+  EXPECT_EQ(splitEjitFixedRegion(2048, 1024, 256, 256).Result,
+            EJitFixedSplitResult::NotEngaged);
+  EXPECT_EQ(splitEjitFixedRegion(0, 1024, 256, 0).Result,
+            EJitFixedSplitResult::NotEngaged);
+  EXPECT_EQ(splitEjitFixedRegion(0, 1024, 256, 3).Result,
+            EJitFixedSplitResult::NotEngaged);
+}
+
+// The fixed-region carve is placement-agnostic: a kind=Far manager (the Tier-1
+// slice) carves pools from its fixed region without ever consulting the raw
+// allocator, exactly like the near manager.
+// getStats().usesFixedRegion reflects the memory source: 1 for a fixed-region
+// manager (far kind included), 0 for a dynamically allocated one.
+TEST(EJitCodePoolFixed, StatsReportFixedRegionMode) {
+  constexpr size_t kAlign = 256;
+  constexpr size_t kPool = 256;
+  constexpr size_t kRegion = 512;
+  void *Region = testAlignedAlloc(kAlign, kRegion);
+  ASSERT_NE(Region, nullptr);
+  std::unique_ptr<void, void (*)(void *)> Guard(Region, testAlignedFree);
+
+  EJitCodePoolManager::Options FixedO;
+  FixedO.kind = EJitCodePoolKind::Far;
+  FixedO.poolSize = kPool;
+  FixedO.poolAlign = kAlign;
+  FixedO.minCodeAlign = 64;
+  FixedO.sealPageSize = kAlign;
+  FixedO.fixedBase = reinterpret_cast<uintptr_t>(Region);
+  FixedO.fixedSize = kRegion;
+  MockSre M;
+  auto FixedMgr = makeManager(M, FixedO);
+  EXPECT_EQ(FixedMgr.getStats().usesFixedRegion, 1u);
+
+  auto DynamicMgr = makeManager(M, smallOpts());
+  EXPECT_EQ(DynamicMgr.getStats().usesFixedRegion, 0u);
+}
+
+TEST(EJitCodePoolFixed, FarKindCarvesFixedPoolsWithoutAlloc) {
+  constexpr size_t kAlign = 256;
+  constexpr size_t kPool = 256;
+  constexpr size_t kRegion = 1024; // 4 pools
+  void *Region = testAlignedAlloc(kAlign, kRegion);
+  ASSERT_NE(Region, nullptr);
+  std::unique_ptr<void, void (*)(void *)> Guard(Region, testAlignedFree);
+
+  EJitCodePoolManager::Options O;
+  O.kind = EJitCodePoolKind::Far;
+  O.poolSize = kPool;
+  O.poolAlign = kAlign;
+  O.minCodeAlign = 64;
+  O.sealPageSize = kAlign;
+  O.fixedBase = reinterpret_cast<uintptr_t>(Region);
+  O.fixedSize = kRegion;
+
+  MockSre M;
+  auto Mgr = makeManager(M, O);
+
+  uintptr_t RegionBase = reinterpret_cast<uintptr_t>(Region);
+  uintptr_t Prev = 0;
+  for (int i = 0; i < 4; ++i) {
+    void *P = cantFail(Mgr.allocateCode(kPool, 64));
+    uintptr_t AP = A(P);
+    EXPECT_GE(AP, RegionBase);
+    EXPECT_LT(AP, RegionBase + kRegion);
+    EXPECT_EQ(AP % kAlign, 0u);
+    EXPECT_NE(AP, Prev);
+    Prev = AP;
+  }
+  EXPECT_EQ(M.AllocCalls, 0u);
+}
+
+// Far-slice exhaustion is the same clean Error as the near pool: no fallback
+// to dynamic allocation (the Tier-1 compile fails; the function stays AOT).
+TEST(EJitCodePoolFixed, FarKindExhaustsCleanlyNoDynamicFallback) {
+  constexpr size_t kAlign = 256;
+  constexpr size_t kPool = 256;
+  constexpr size_t kRegion = 512; // 2 pools
+  void *Region = testAlignedAlloc(kAlign, kRegion);
+  ASSERT_NE(Region, nullptr);
+  std::unique_ptr<void, void (*)(void *)> Guard(Region, testAlignedFree);
+
+  EJitCodePoolManager::Options O;
+  O.kind = EJitCodePoolKind::Far;
+  O.poolSize = kPool;
+  O.poolAlign = kAlign;
+  O.minCodeAlign = 64;
+  O.sealPageSize = kAlign;
+  O.fixedBase = reinterpret_cast<uintptr_t>(Region);
+  O.fixedSize = kRegion;
+
+  MockSre M;
+  auto Mgr = makeManager(M, O);
+
+  cantFail(Mgr.allocateCode(kPool, 64));
+  cantFail(Mgr.allocateCode(kPool, 64));
+  Expected<void *> E = Mgr.allocateCode(kPool, 64);
+  ASSERT_FALSE(E) << "far fixed slice must exhaust cleanly, not fall back";
+  std::string Msg = toString(E.takeError());
+  EXPECT_NE(Msg.find("fixed code-pool region exhausted"), std::string::npos);
+  EXPECT_NE(Msg.find("no fallback to dynamic allocation"), std::string::npos);
+  EXPECT_EQ(M.AllocCalls, 0u);
+}
+
+// Tail carve (the Tier-1 far-slice wiring): pools come off the region end
+// toward the front — descending pool bases, each still aligned, the raw
+// allocator never consulted, and the unaligned tail bytes left as slack.
+TEST(EJitCodePoolFixed, FarKindTailCarveDescendingPools) {
+  constexpr size_t kAlign = 256;
+  constexpr size_t kPool = 256;
+  constexpr size_t kRegion = 1152; // 4 pools + 128B tail slack
+  void *Region = testAlignedAlloc(kAlign, kRegion);
+  ASSERT_NE(Region, nullptr);
+  std::unique_ptr<void, void (*)(void *)> Guard(Region, testAlignedFree);
+
+  EJitCodePoolManager::Options O;
+  O.kind = EJitCodePoolKind::Far;
+  O.poolSize = kPool;
+  O.poolAlign = kAlign;
+  O.minCodeAlign = 64;
+  O.sealPageSize = kAlign;
+  O.fixedBase = reinterpret_cast<uintptr_t>(Region);
+  O.fixedSize = kRegion;
+  O.fixedTailCarve = true;
+
+  MockSre M;
+  auto Mgr = makeManager(M, O);
+
+  uintptr_t RegionBase = reinterpret_cast<uintptr_t>(Region);
+  uintptr_t Ceiling = RegionBase + 1024; // alignDown(end, poolAlign)
+  uintptr_t Prev = SIZE_MAX;
+  for (int i = 0; i < 4; ++i) {
+    void *P = cantFail(Mgr.allocateCode(kPool, 64));
+    uintptr_t AP = A(P);
+    EXPECT_EQ(AP, Ceiling - kPool * (i + 1));
+    EXPECT_LT(AP, Prev);
+    EXPECT_EQ(AP % kAlign, 0u);
+    Prev = AP;
+  }
+  EXPECT_EQ(M.AllocCalls, 0u);
+  // The tail slack is not used: the 5th pool is a clean exhaustion.
+  Expected<void *> E = Mgr.allocateCode(kPool, 64);
+  ASSERT_FALSE(E) << "tail slack must not be carved into a pool";
+  consumeError(E.takeError());
+}
+
 TEST(EJitCodePool4K, RestoreAttemptsRemainingPagesAfterFailure) {
   MockSre4K M;
   auto O = fourKOpts();

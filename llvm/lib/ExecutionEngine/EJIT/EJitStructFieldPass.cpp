@@ -2,6 +2,9 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
 #include "EJitFieldFoldUtils.h"
+#ifdef EJIT_DSAN
+#include "EJitDsan.h"
+#endif
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -16,6 +19,17 @@ using namespace llvm::ejit;
 using namespace llvm::ejit::fieldfold;
 
 #define DEBUG_TYPE "ejit-struct-field"
+
+namespace {
+const GlobalVariable *findRootGV(const Value *V) {
+  V = V->stripPointerCasts();
+  if (auto *GV = dyn_cast<GlobalVariable>(V))
+    return GV;
+  if (auto *GEP = dyn_cast<GEPOperator>(V))
+    return findRootGV(GEP->getPointerOperand());
+  return nullptr;
+}
+} // namespace
 
 PreservedAnalyses
 EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
@@ -39,6 +53,15 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   SmallVector<Replacement, 8> Roots;
   SmallVector<LoadInst *, 16> PendingFields;
   SmallVector<Replacement, 16> replacements;
+#ifdef EJIT_DSAN
+  auto Capture = [&](LoadInst &LI, Constant *C, FoldSource Source, bool Absolute,
+                     const EJitFreeDimAssumptions *EffAssumed = nullptr) {
+    if (dsanCapture_)
+      captureDsan(*dsanCapture_, LI, C, Source, Absolute,
+                          gvPeriodMap_, registry_, DL,
+                          EffAssumed ? *EffAssumed : freeDimAssumptions_);
+  };
+#endif
 #ifdef EJIT_DIAG_ENABLE
   size_t totalLoads = 0, periodConstLoads = 0;
   // Only the ejit_entry function (or any function that actually has period_const
@@ -63,8 +86,17 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       // may_const fields. It has no may_const marker of its own, but replacing
       // it here exposes a concrete address to IPSCCP and later StructFieldPass
       // rounds, including when the field access lives in a non-inlined helper.
+#ifdef EJIT_DSAN
+      // DSAN mode suppresses the annotation-driven root bake too: a baked
+      // root pointer would let later address folding bake the pointee
+      // fields, and the business computation must read the real memory.
+      if (!dsanNoFoldLoads_)
+#endif
       if (Constant *C = tryReplacePeriodPointerBase(
               LI, gvPeriodMap_, registry_, DL)) {
+#ifdef EJIT_DSAN
+        Capture(*LI, C, {findRootGV(LI->getPointerOperand()), 0}, false);
+#endif
         Roots.push_back({LI, C});
         continue;
       }
@@ -80,49 +112,91 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
 #ifdef EJIT_DIAG_ENABLE
       ++periodConstLoads;
 #endif
+#ifdef EJIT_DSAN
+      if (dsanNoFoldLoads_)
+        // DSAN mode: the annotated load survives into the version, and the
+        // final drift walk captures it as an observation site with the
+        // compile-time value as its baseline. Everything below (the fold
+        // patterns and the fold-time capture) is annotation-truth-driven
+        // and stays unreachable; dimension substitution is not.
+        continue;
+#endif
 
       Value *PtrOp = LI->getPointerOperand();
 
       // Try each access pattern in order.
+      [[maybe_unused]] FoldSource Source;
+      FoldSource *Observed = nullptr;
+#ifdef EJIT_DSAN
+      if (dsanCapture_)
+        Observed = &Source;
+#endif
       Constant *C = tryReplacePeriodAbsoluteAddress(
           LI, F, gvPeriodMap_, periodConstFieldMap_, registry_, DL,
-          freeDimAssumptions_);
+          freeDimAssumptions_, /*Witness=*/nullptr, Observed);
+#ifdef EJIT_DSAN
+      const bool Absolute = C != nullptr;
+#endif
 
       // Pattern 0: an ejit_bound_ptr parameter. Only the marked load is read
       // from the shared object; the pointer argument and all dynamic fields
       // remain live inputs to the specialization.
+      [[maybe_unused]] bool BoundFold = false;
       if (!C) {
         for (const BoundPointerState &State : boundStates_) {
           C = tryReplaceBoundPointer(LI, State.view.rawPtr, State.view.size,
                                      State.boundArguments, DL,
                                      freeDimAssumptions_);
-          if (C)
+          if (C) {
+#ifdef EJIT_DSAN
+            if (dsanCapture_) {
+              captureBoundDsan(*dsanCapture_, *LI, C,
+                                        State.view.rawPtr, State.view.size,
+                                        State.periodName,
+                                        State.boundArguments, DL,
+                                        freeDimAssumptions_);
+              // The generic capture below cannot describe a borrowed pointee
+              // (no source GV); skip it for this fold.
+              BoundFold = true;
+            }
+#endif
             break;
+          }
         }
       }
 
       // Pattern 1: direct GlobalVariable load (scalar static variable).
       if (!C) {
-        if (auto *GV = dyn_cast<GlobalVariable>(PtrOp->stripPointerCasts()))
+        if (auto *GV = dyn_cast<GlobalVariable>(PtrOp->stripPointerCasts())) {
           C = tryReplaceDirectGV(LI, GV, gvPeriodMap_, registry_, DL);
+          if (C)
+            Source = {GV, 0};
+        }
       }
 
       // Pattern 2: GEP-based access (array or struct field).
-      if (!C)
+      if (!C) {
         C = tryReplaceDirectGEP(LI, PtrOp, gvPeriodMap_, periodConstFieldMap_,
                                 registry_, DL, freeDimAssumptions_,
                                 F.getName() == boundRootFunction_
                                     ? &localWitnessPeriods_
                                     : nullptr);
+        if (C)
+          Source = {findRootGV(PtrOp), 0};
+      }
 
       // Pattern 3: indirect pointer access (pointer-type period variable,
       // then any number of period_const pointer fields).
       if (!C)
         C = tryReplaceIndirect(LI, PtrOp, gvPeriodMap_, registry_, DL);
 
-      if (C)
+      if (C) {
+#ifdef EJIT_DSAN
+        if (!BoundFold)
+          Capture(*LI, C, Source, Absolute);
+#endif
         replacements.push_back({LI, C});
-      else
+      } else
         PendingFields.push_back(LI);
     }
   }
@@ -135,17 +209,47 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
     R.LI->replaceAllUsesWith(R.ConstVal);
   }
   for (LoadInst *LI : PendingFields) {
+    [[maybe_unused]] FoldSource Source;
+    FoldSource *Observed = nullptr;
+#ifdef EJIT_DSAN
+    if (dsanCapture_)
+      Observed = &Source;
+#endif
     Constant *C = Roots.empty() ? nullptr
                                 : tryReplacePeriodAbsoluteAddress(
                                       LI, F, gvPeriodMap_, periodConstFieldMap_,
-                                      registry_, DL, freeDimAssumptions_);
+                                      registry_, DL, freeDimAssumptions_,
+                                      /*Witness=*/nullptr, Observed);
+#ifdef EJIT_DSAN
+    const bool Absolute = C != nullptr;
+    // PHI-witness exports: the fold's source and the PHI binding the
+    // residue enumeration must evaluate under (each feasible edge agrees
+    // on the folded value, so the last witness binding is a valid context).
+    FoldSource PhiSource;
+    EJitFreeDimAssumptions PhiAssumed;
+#endif
     if (!C)
       C = tryReplacePhiWitness(
           LI, gvPeriodMap_, periodConstFieldMap_, registry_, DL,
           freeDimAssumptions_,
-          F.getName() == boundRootFunction_ ? &localWitnessPeriods_ : nullptr);
-    if (C)
+          F.getName() == boundRootFunction_ ? &localWitnessPeriods_ : nullptr
+#ifdef EJIT_DSAN
+              ,
+              dsanCapture_ ? &PhiSource : nullptr,
+              dsanCapture_ ? &PhiAssumed : nullptr
+#endif
+      );
+    if (C) {
+#ifdef EJIT_DSAN
+      if (!Absolute)
+        // Folded through the witness path: Source was never filled by the
+        // absolute attempt, so use the exported witness source and binding.
+        Capture(*LI, C, PhiSource, /*Absolute=*/false, &PhiAssumed);
+      else
+        Capture(*LI, C, Source, Absolute);
+#endif
       replacements.push_back({LI, C});
+    }
 #ifdef EJIT_DIAG_ENABLE
     else
       logReplaceFailure(LI, gvPeriodMap_, registry_, DL, freeDimAssumptions_);

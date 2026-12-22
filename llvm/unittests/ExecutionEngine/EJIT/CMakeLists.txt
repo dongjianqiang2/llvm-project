@@ -56,6 +56,27 @@ endif()
 # a production accessor or changing the runtime ABI.
 target_compile_definitions(EJITTests PRIVATE EJIT_SRE_TASKPOOL_TESTING)
 
+# Worker-only substitution verifier tests: host-only build shape (no SRE
+# worker core pinning, no batched publish) mirroring the EJITTests gates above.
+if(EJIT_DSAN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND NOT EJIT_FREESTANDING AND NOT EJIT_CODE_POOL_BATCHED_PUBLISH AND
+   EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE STREQUAL "")
+  target_sources(EJITTests PRIVATE EJitDsanTest.cpp)
+  target_include_directories(EJITTests PRIVATE
+    "${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT")
+  # The test TU reads the same pacing knobs as the linked gate code; without
+  # these definitions it would silently fall back to the header defaults
+  # while the gate runs on the configured values.
+  target_compile_definitions(EJITTests PRIVATE
+    EJIT_DSAN_SCAN_INTERVAL=${EJIT_DSAN_SCAN_INTERVAL}
+    EJIT_DSAN_SCANS_PER_FUNCTION=${EJIT_DSAN_SCANS_PER_FUNCTION}
+    EJIT_DSAN_WATCHDOG_CALLS=${EJIT_DSAN_WATCHDOG_CALLS}
+    EJIT_DSAN_MAX_SLOTS=${EJIT_DSAN_MAX_SLOTS}
+    EJIT_DSAN_MAX_CORES=${EJIT_DSAN_MAX_CORES}
+    EJIT_DSAN_MAX_SITES=${EJIT_DSAN_MAX_SITES}
+    EJIT_DSAN_STEP_BUDGET=${EJIT_DSAN_STEP_BUDGET})
+endif()
+
 # The value-profile test sources are #ifdef EJIT_SRE_PGO_VALUE_PROFILE-gated,
 # matching the LLVMEJIT build; without these definitions they compile to empty
 # translation units.

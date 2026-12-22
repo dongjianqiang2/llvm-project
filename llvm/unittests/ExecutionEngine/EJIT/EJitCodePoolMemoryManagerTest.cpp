@@ -791,6 +791,147 @@ TEST(EJitCodePoolMemMgr4K, AbandonRestoresWholeSlabToRx) {
   EXPECT_EQ(M.SealedPages.size(), WritablePages);
 }
 
+// ---- Tier-1 fixed slice (EJIT_FIXED_CODE_POOL_FOR_T1) ----
+
+// Full routing path with both pools pinned to one simulated .text.ejit region
+// (split 2MiB near / 2MiB far, as splitEjitFixedRegion derives at runtime): a
+// spec_t1_ graph lands in the FAR slice — the raw allocator is never
+// consulted, the slab pages are enable_rw'd inside the far slice, finalize
+// seals only exec pages there, and the range carries the __profc_-like
+// writable extent plus requiresPeerEnableRw (fixed RX far slice) — while a
+// spec_t2_ graph lands in the NEAR front slice. The two slices stay disjoint.
+TEST(EJitCodePoolMemMgr4K, Tier1RoutesToFarFixedSlice) {
+  constexpr size_t kRegion = kTwoMiB * 2;
+  void *Region = testAlignedAlloc(kTwoMiB, kRegion);
+  ASSERT_NE(Region, nullptr);
+  std::unique_ptr<void, void (*)(void *)> Guard(Region, testAlignedFree);
+  uintptr_t NearBase = reinterpret_cast<uintptr_t>(Region);
+  uintptr_t FarBase = NearBase + kTwoMiB;
+
+  MockSre4K M;
+  auto NearOpts = fourKMemMgrOpts();
+  NearOpts.kind = EJitCodePoolKind::Near;
+  NearOpts.fixedBase = NearBase;
+  NearOpts.fixedSize = kTwoMiB;
+  NearOpts.needsEnableRw = true;
+  auto FarOpts = fourKMemMgrOpts();
+  FarOpts.kind = EJitCodePoolKind::Far;
+  FarOpts.fixedBase = FarBase;
+  FarOpts.fixedSize = kTwoMiB;
+  FarOpts.needsEnableRw = true;
+  FarOpts.fixedTailCarve = true;
+  EJitCodePoolManager Near(
+      NearOpts, [&M](size_t N) { return M.rawAlloc(N); },
+      [&M](void *V) { return M.seal(V); },
+      [&M](void *B, size_t S) { return M.split(B, S); },
+      [&M](void *V) { return M.enableRw(V); });
+  EJitCodePoolManager Far(
+      FarOpts, [&M](size_t N) { return M.rawAlloc(N); },
+      [&M](void *V) { return M.seal(V); },
+      [&M](void *B, size_t S) { return M.split(B, S); },
+      [&M](void *V) { return M.enableRw(V); });
+  EJitCodePoolMemoryManager MM(Near, Far, kFourKiB);
+
+  // Tier-1: spec_t1_ dylib with a __profc_-like writable data section.
+  JITLinkDylib Tier1("spec_t1_1");
+  auto G1 = makeTextAndDataGraph(0x1000, 0x2000);
+  auto IFA1 = cantFail(MM.allocate(&Tier1, *G1));
+  void *Tier1Text = blockAddrByExec(*G1, /*WantExec=*/true);
+  ASSERT_NE(Tier1Text, nullptr);
+  uintptr_t T1 = reinterpret_cast<uintptr_t>(Tier1Text);
+
+  EXPECT_GE(T1, FarBase);
+  EXPECT_LT(T1, FarBase + kTwoMiB);
+  EXPECT_EQ(Near.getStats().poolCount, 0u);
+  EXPECT_EQ(Far.getStats().poolCount, 1u);
+  EXPECT_TRUE(M.Origs.empty()); // far slice, not SRE_MemDbgAlloc
+  for (uintptr_t P : M.RwEnabledPages) {
+    EXPECT_GE(P, FarBase);
+    EXPECT_LT(P, FarBase + kTwoMiB);
+  }
+
+  auto FA1 = cantFail(IFA1->finalize());
+  for (uintptr_t P : M.SealedPages) {
+    EXPECT_GE(P, FarBase);
+    EXPECT_LT(P, FarBase + kTwoMiB);
+  }
+  EJitCompiledCodeInfo T1Info{};
+  ASSERT_TRUE(Far.findRange(Tier1Text, T1Info));
+  EXPECT_EQ(T1Info.poolKind, EJitCodePoolKind::Far);
+  EXPECT_EQ(T1Info.writableCount, 1u);
+  EXPECT_EQ(T1Info.requiresPeerEnableRw, 1u); // fixed RX far slice
+
+  // Tier-2: pure code, lands in the near front slice.
+  JITLinkDylib Tier2("spec_t2_1");
+  auto G2 = makeCodeGraph(64, 0x4000);
+  auto IFA2 = cantFail(MM.allocate(&Tier2, *G2));
+  void *Tier2Text = firstBlockAddr(*G2);
+  uintptr_t T2 = reinterpret_cast<uintptr_t>(Tier2Text);
+  EXPECT_GE(T2, NearBase);
+  EXPECT_LT(T2, NearBase + kTwoMiB);
+  EXPECT_EQ(Near.getStats().poolCount, 1u);
+
+  auto FA2 = cantFail(IFA2->finalize());
+  EJitCompiledCodeInfo T2Info{};
+  ASSERT_TRUE(Near.findRange(Tier2Text, T2Info));
+  EXPECT_EQ(T2Info.poolKind, EJitCodePoolKind::Near);
+
+  cantFail(MM.deallocate(std::move(FA1)));
+  cantFail(MM.deallocate(std::move(FA2)));
+}
+
+// Far-slice exhaustion propagates out of MM.allocate as a clean Error before
+// any enable_rw: that function's Tier-1 compile fails (it stays AOT), and the
+// near pool is unaffected.
+TEST(EJitCodePoolMemMgr, FarFixedExhaustionFailsT1AllocateCleanly) {
+  constexpr size_t kPool = 4096; // exactly one pool in the far fixed slice
+  void *Region = testAlignedAlloc(kPool, kPool);
+  ASSERT_NE(Region, nullptr);
+  std::unique_ptr<void, void (*)(void *)> Guard(Region, testAlignedFree);
+
+  MockSre M;
+  auto FarOpts = poolOpts(kPool);
+  FarOpts.kind = EJitCodePoolKind::Far;
+  FarOpts.fixedBase = reinterpret_cast<uintptr_t>(Region);
+  FarOpts.fixedSize = kPool;
+  FarOpts.needsEnableRw = true;
+  FarOpts.fixedTailCarve = true;
+  EJitCodePoolManager Far(
+      FarOpts, [&M](size_t N) { return M.rawAlloc(N); },
+      [&M](void *B) { return M.seal(B); }, [](void *, size_t) { return 0u; },
+      [&M](void *V) { return M.enableRw(V); });
+  EJitCodePoolManager Near(
+      poolOpts(256 * 1024), [&M](size_t N) { return M.rawAlloc(N); },
+      [&M](void *B) { return M.seal(B); }, [](void *, size_t) { return 0u; },
+      [&M](void *V) { return M.enableRw(V); });
+  EJitCodePoolMemoryManager MM(Near, Far, kFourKiB);
+
+  JITLinkDylib Tier1("spec_t1_1");
+  auto G1 = makeCodeGraph(64, 0x1000); // one page: fills the far pool
+  auto IFA1 = cantFail(MM.allocate(&Tier1, *G1));
+  size_t RwCalls = M.RwEnableCalls;
+  EXPECT_GT(RwCalls, 0u); // the first slab was enable_rw'd
+
+  auto G2 = makeCodeGraph(64, 0x2000);
+  auto Res = MM.allocate(&Tier1, *G2);
+  ASSERT_FALSE((bool)Res) << "far-slice exhaustion must fail cleanly";
+  std::string Msg = toString(Res.takeError());
+  EXPECT_NE(Msg.find("fixed code-pool region exhausted"), std::string::npos);
+  EXPECT_NE(Msg.find("no fallback to dynamic allocation"), std::string::npos);
+  EXPECT_EQ(M.RwEnableCalls, RwCalls); // failed before enableRwRange
+
+  // The near pool is unaffected: a Tier-2 graph still allocates (dynamically).
+  JITLinkDylib Tier2("spec_t2_1");
+  auto G3 = makeCodeGraph(64, 0x3000);
+  auto IFA3 = cantFail(MM.allocate(&Tier2, *G3));
+  EXPECT_EQ(Near.getStats().poolCount, 1u);
+
+  auto FA1 = cantFail(IFA1->finalize());
+  auto FA3 = cantFail(IFA3->finalize());
+  cantFail(MM.deallocate(std::move(FA1)));
+  cantFail(MM.deallocate(std::move(FA3)));
+}
+
 TEST(EJitCodePoolMemMgrBatch, AbandonLeavesDeadSharedPageRwNxAndUnreused) {
   constexpr size_t kRegion = kTwoMiB;
   void *Region = testAlignedAlloc(kTwoMiB, kRegion);

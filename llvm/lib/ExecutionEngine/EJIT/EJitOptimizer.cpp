@@ -2,6 +2,11 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
 #include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
+
+#ifdef EJIT_DSAN
+#include "EJitDsan.h"
+#include "llvm/IR/IRBuilder.h"
+#endif
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
 #include "llvm/ExecutionEngine/EJIT/EJitBranchProfile.h"
 #include "llvm/ADT/DenseSet.h"
@@ -399,6 +404,258 @@ static void preparePreservedEntryReferences(Module &M, StringRef EntryName) {
       static_cast<unsigned>(Root->use_empty()));
 }
 
+#ifdef EJIT_DSAN
+/// Emit the EJIT-DSAN entry stub (see EJIT_DSAN_CHECK.md for the shape) at
+/// the very end of runPipeline, after the last StructFieldPass run and the
+/// audit snapshot, so no later pass can re-fold the check loads. Every
+/// function with its own bound folds gets a stub; one gate call per entry,
+/// and the gate's returned rank selects the bound argument this scan
+/// checks — all of its published fields. Folded fields compare their baked
+/// constant, drift fields report the observed value through the hook;
+/// everything rejoins — report-only.
+static void emitDsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
+  EJitDsanCapture *Cap = Ctx.dsanCapture;
+  if (!Cap || Cap->entryFolds.empty())
+    return;
+  Function *F = M.getFunction(Ctx.fnName);
+  if (!F || F->isDeclaration())
+    return;
+  // A fold captured from another function's formals belongs to THAT
+  // function's argument list; only the entry's own folds are emittable.
+  unsigned Foreign = 0;
+  for (const EJitDsanEntryFold &EF : Cap->entryFolds)
+    if (EF.function != Ctx.fnName || EF.argNo >= F->arg_size())
+      ++Foreign;
+  if (Foreign == Cap->entryFolds.size())
+    return; // Nothing emittable for this function.
+  if (Foreign)
+    EJIT_DIAG_VERBOSE("[EJIT-DSAN] entry stub skipped %u fold(s) owned by "
+                      "other module functions fn=%s",
+                      Foreign, Ctx.fnName.c_str());
+  // Claim the slot only when at least one site can still publish: a
+  // budget-exhausted compile claiming a slot would park a bound=0 dead slot
+  // (or worse, rename a dead slot and bury the previous claimant's trace).
+  const uint32_t SiteWatermark = gEJitDsanState.siteCounter.loadRelaxed();
+  if (SiteWatermark >= EJIT_DSAN_MAX_SITES) {
+    // Count the wholesale-dropped folds so the exact-exhaustion case (a
+    // budget that filled up before this compile) still shows a nonzero
+    // entry_sites_dropped and the FULL marker in the dump — the per-fold
+    // rejection path inside ejitDsanPublishSite is unreachable here.
+    gEJitDsanState.sitesDropped.fetchAddRelaxed(
+        Cap->entryFolds.size() - Foreign);
+    EJIT_DIAG("[EJIT-DSAN] capture DROPPED: site budget full (cap=%d) "
+              "fn=%s folds=%zu",
+              EJIT_DSAN_MAX_SITES, Ctx.fnName.c_str(), Cap->entryFolds.size());
+    return;
+  }
+  const uint32_t Slot = ejitDsanClaimSlot(Ctx.fnName);
+  if (Slot == kEJitDsanNoSlot) {
+    // Whole-capture loss to a full SLOT table: counted separately from the
+    // site budget so entry_sites_dropped stays about sites.
+    gEJitDsanState.slotsDropped.fetchAddRelaxed(1);
+    EJIT_DIAG("[EJIT-DSAN] capture DROPPED: slot table full (cap=%d) fn=%s",
+              EJIT_DSAN_MAX_SLOTS, Ctx.fnName.c_str());
+    return;
+  }
+  SmallVector<EJitDsanEntryFold *, 8> Published;
+  unsigned BudgetSkipped = 0;
+  for (EJitDsanEntryFold &EF : Cap->entryFolds) {
+    if (EF.function != Ctx.fnName || EF.argNo >= F->arg_size())
+      continue; // Counted and logged above.
+    const uint8_t Kind = EF.folded ? kEJitDsanKindFolded : kEJitDsanKindDrift;
+    const uint32_t Site =
+        ejitDsanPublishSite(Slot, Ctx.fnName, EF.period, Kind,
+                            static_cast<uint8_t>(Ctx.tier), EF.argNo,
+                            EF.width, EF.align, EF.byteOffset, EF.expected);
+    if (Site == kEJitDsanNoSite) {
+      ++BudgetSkipped;
+      continue;
+    }
+    EF.siteId = Site;
+    Published.push_back(&EF);
+  }
+  if (Published.empty())
+    // Everything own was budget-skipped: a gate-only stub would charge the
+    // function for nothing.
+    return;
+  if (BudgetSkipped)
+    // One line per compile, mirroring the version-budget discipline — this
+    // capture's remaining folds stay worker-probe-only.
+    EJIT_DIAG("[EJIT-DSAN] capture DROPPED: site budget full (cap=%d) "
+              "fn=%s folds=%u",
+              EJIT_DSAN_MAX_SITES, Ctx.fnName.c_str(), BudgetSkipped);
+  SmallVector<uint32_t, 8> RankArgs;
+  for (const EJitDsanEntryFold *EF : Published)
+    if (!is_contained(RankArgs, EF->argNo))
+      RankArgs.push_back(EF->argNo);
+  sort(RankArgs);
+  // Before emission, and only once at least one site is published: this
+  // ordering is the gate's liveness invariant — a nonzero boundCount
+  // implies activeSites >= 1 implies a real stub exists, so an armed slot
+  // can never be a dead slot the claim path might rename. The version goes
+  // live only after the compile, so the next arming on any core serves
+  // every bound argument this stub scans.
+  ejitDsanSetSlotBound(Slot, RankArgs.size());
+
+  LLVMContext &C = M.getContext();
+  auto *GateTy =
+      FunctionType::get(Type::getInt32Ty(C), {Type::getInt32Ty(C)}, false);
+  auto *HookTy = FunctionType::get(
+      Type::getVoidTy(C),
+      {Type::getInt32Ty(C), PointerType::get(C, 0), Type::getInt64Ty(C)},
+      false);
+  FunctionCallee Gate = M.getOrInsertFunction("__ejit_dsan_gate", GateTy);
+  FunctionCallee Hook = M.getOrInsertFunction("__ejit_dsan_mismatch", HookTy);
+
+  // Split the entry block after its PHIs (if any): the head keeps every
+  // predecessor and PHIs untouched; the rest becomes the continuation.
+  BasicBlock *Head = &F->getEntryBlock();
+  BasicBlock::iterator It = Head->begin();
+  while (isa<PHINode>(It))
+    ++It;
+  BasicBlock *Cont = Head->splitBasicBlock(It, "dsan.cont");
+  Head->getTerminator()->eraseFromParent();
+  IRBuilder<> B(Head);
+#ifdef EJIT_FREESTANDING
+  // The per-core schedule is one plain global (the platform gives every
+  // core its own instance), so the stub reaches it with one constant load:
+  // a call of a NON-served function costs that load, a compare, and a
+  // branch — no call, no write, no shared traffic. Only the served
+  // function's calls go further: the countdown skip below, then the gate.
+  auto *Cell = cast<GlobalVariable>(
+      M.getOrInsertGlobal("__ejit_dsan_cell", B.getInt8Ty()));
+  auto *ActAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitDsanCell, active)), "dsan.cact");
+  Value *Act =
+      B.CreateAlignedLoad(B.getInt32Ty(), ActAddr, Align(4), "dsan.active");
+  Value *Go = B.CreateOr(
+      B.CreateICmpEQ(Act, B.getInt32(0), "dsan.idle"),
+      B.CreateICmpEQ(Act, B.getInt32(Slot + 1), "dsan.mine"), "dsan.go");
+  BasicBlock *Served = BasicBlock::Create(C, "dsan.served", F, Cont);
+#if EJIT_DSAN_WATCHDOG_CALLS != 0
+  // Stall watchdog on the bounce path: count the bounced calls (this is
+  // exactly the wedge symptom — the served function is not being called)
+  // and let the gate force-rotate the schedule once a full window of them
+  // accumulates without a single scan.
+  BasicBlock *Wd = BasicBlock::Create(C, "dsan.wd", F, Cont);
+  BasicBlock *WdGate = BasicBlock::Create(C, "dsan.wdgate", F, Cont);
+  B.CreateCondBr(Go, Served, Wd);
+  B.SetInsertPoint(Wd);
+  auto *WdAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitDsanCell, watchdog)), "dsan.cwd");
+  Value *W = B.CreateAlignedLoad(B.getInt32Ty(), WdAddr, Align(4), "dsan.w");
+  Value *W2 = B.CreateAdd(W, B.getInt32(1), "dsan.w2");
+  B.CreateAlignedStore(W2, WdAddr, Align(4));
+  B.CreateCondBr(
+      B.CreateICmpUGE(W2, B.getInt32(EJIT_DSAN_WATCHDOG_CALLS), "dsan.trip"),
+      WdGate, Cont);
+  B.SetInsertPoint(WdGate);
+  B.CreateCall(Gate, {B.getInt32(Slot)});
+  B.CreateBr(Cont);
+#else
+  B.CreateCondBr(Go, Served, Cont);
+#endif
+  B.SetInsertPoint(Served);
+  // Interval skip, inline on the private cell: a plain load and store, the
+  // owning core is the only writer.
+  auto *CdAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitDsanCell, countdown)), "dsan.ccd");
+  Value *Cd =
+      B.CreateAlignedLoad(B.getInt32Ty(), CdAddr, Align(4), "dsan.cd");
+  BasicBlock *Dec = BasicBlock::Create(C, "dsan.dec", F, Cont);
+  BasicBlock *GateBB = BasicBlock::Create(C, "dsan.gate", F, Cont);
+  B.CreateCondBr(B.CreateICmpNE(Cd, B.getInt32(0), "dsan.skip"), Dec, GateBB);
+  B.SetInsertPoint(Dec);
+  B.CreateAlignedStore(B.CreateSub(Cd, B.getInt32(1), "dsan.next"), CdAddr,
+                       Align(4));
+#if EJIT_DSAN_WATCHDOG_CALLS != 0
+  // A countdown decrement is progress toward the next scan, not a stall:
+  // clear the watchdog inline so a round-robin over many functions never
+  // trips it (the cold-armed-function wedge still accumulates).
+  B.CreateAlignedStore(
+      B.getInt32(0),
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitDsanCell, watchdog)), "dsan.wclr"),
+      Align(4));
+#endif
+  B.CreateBr(Cont);
+  B.SetInsertPoint(GateBB);
+#else
+  BasicBlock *GateBB = BasicBlock::Create(C, "dsan.gate", F, Cont);
+  B.CreateBr(GateBB);
+  B.SetInsertPoint(GateBB);
+#endif
+  CallInst *Sub = B.CreateCall(Gate, {B.getInt32(Slot)}, "dsan.sub");
+  SwitchInst *Rotate =
+      B.CreateSwitch(Sub, Cont, static_cast<unsigned>(RankArgs.size()));
+
+  for (unsigned Rank = 0; Rank < RankArgs.size(); ++Rank) {
+    BasicBlock *Check =
+        BasicBlock::Create(C, ("dsan.check" + Twine(Rank)).str(), F, Cont);
+    Rotate->addCase(B.getInt32(Rank), Check);
+    B.SetInsertPoint(Check);
+    for (EJitDsanEntryFold *EF : Published) {
+      if (EF->argNo != RankArgs[Rank])
+        continue;
+      Type *LoadTy = EF->width == 1 ? Type::getInt1Ty(C)
+                                    : Type::getIntNTy(C, EF->width);
+      Argument *Arg = F->getArg(EF->argNo);
+      Value *Addr =
+          B.CreateInBoundsGEP(B.getInt8Ty(), Arg, B.getInt64(EF->byteOffset));
+      if (!EF->folded) {
+        // Drift observation: every scan of this argument reports the field
+        // value through the hook — no comparison here; the hook protocol
+        // judges it against the last-seen baseline. Acquire when the
+        // original load was atomic.
+        LoadInst *V = B.CreateAlignedLoad(LoadTy, Addr, MaybeAlign(EF->align));
+        if (EF->atomic)
+          V->setAtomic(AtomicOrdering::Acquire);
+        B.CreateCall(Hook,
+                     {B.getInt32(EF->siteId), Arg,
+                      B.CreateZExt(V, B.getInt64Ty(), "dsan.seen")});
+        continue;
+      }
+      Value *V = B.CreateAlignedLoad(LoadTy, Addr, MaybeAlign(EF->align));
+      Value *Ok =
+          B.CreateICmpEQ(V, ConstantInt::get(LoadTy, EF->expected), "dsan.ok");
+      BasicBlock *Fail = BasicBlock::Create(C, "dsan.fail", F, Cont);
+      BasicBlock *GoOn = BasicBlock::Create(C, "dsan.next", F, Cont);
+      B.CreateCondBr(Ok, GoOn, Fail);
+      B.SetInsertPoint(Fail);
+      B.CreateCall(Hook, {B.getInt32(EF->siteId), Arg,
+                          B.CreateZExt(V, B.getInt64Ty(), "dsan.bad")});
+      B.CreateBr(GoOn);
+      B.SetInsertPoint(GoOn);
+    }
+    B.CreateBr(Cont);
+  }
+}
+
+// Final-module drift walk: classify the annotated loads that survived the
+// fold patterns and enumerate registered objects' annotated fields into
+// the capture. Runs BEFORE emitDsanEntryChecks (the stub's own check
+// loads match the metadata-free bound-field fallback).
+static void captureDsanDrift(Module &M, const SpecializationContext &Ctx,
+                             PeriodArrayRegistry &Registry) {
+  if (!Ctx.dsanCapture)
+    return;
+  // Same construction as the substitution pass: without the root function
+  // the bound-argument propagation falls back to unique-binder inference,
+  // which is ambiguous in multi-entry modules and loses every bound state.
+  SmallVector<EJitLocalWitnessPeriod, 4> LocalPeriods;
+  for (const auto &Dim : Ctx.dimensions)
+    LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
+  EJitStructFieldPass Pass(Registry, Ctx.boundPointers, Ctx.fnName,
+                           LocalPeriods);
+  Pass.setDsanNoFoldLoads(Ctx.dsanMode);
+  Pass.initFromModule(M);
+  Pass.captureDriftSites(M, *Ctx.dsanCapture);
+}
+#endif
+
 void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
   if (preserveDimensions_) {
     clearAnalyses();
@@ -479,6 +736,9 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
   // Phase 1 is common to Gen/Use. In preserved mode, period values exist
   // only in the load evaluator; the real arguments remain in executable IR.
   const auto BoundViews = resolveBoundViews(M, ctx, preserveDimensions_);
+  EJIT_DIAG("bound views fn=%s resolved=%llu/%llu", ctx.fnName.c_str(),
+            static_cast<unsigned long long>(BoundViews.size()),
+            static_cast<unsigned long long>(ctx.boundPointers.size()));
   applyBoundPointerFacts(M, ctx);
   preReplacePeriodIndices(M, ctx);
   runInstCombine(M);
@@ -781,6 +1041,11 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
     recordPeriodConstBenefit(ctx, AuditInputSites, FinalSites,
                           AuditSampledEntries);
 #endif
+#ifdef EJIT_DSAN
+    captureDsanDrift(M, ctx, registry_);
+    if (ctx.dsanMode)
+      emitDsanEntryChecks(M, ctx);
+#endif
     EJIT_DIAG_VERBOSE("pipeline done (Tier-2) func=%s key=0x%016lx",
                       ctx.fnName.c_str(), ctx.cacheKey);
     return;
@@ -792,6 +1057,11 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
   auto FinalSites = collectPeriodConstSites(M, registry_);
   recordPeriodConstBenefit(ctx, AuditInputSites, FinalSites,
                         AuditSampledEntries);
+#endif
+#ifdef EJIT_DSAN
+  captureDsanDrift(M, ctx, registry_);
+  if (ctx.dsanMode)
+    emitDsanEntryChecks(M, ctx);
 #endif
   EJIT_DIAG_VERBOSE("pipeline done func=%s key=0x%016lx", ctx.fnName.c_str(),
                     ctx.cacheKey);
@@ -1251,6 +1521,10 @@ void EJitOptimizer::runStructFieldPass(
     clearAnalyses();
   } else {
     EJitStructFieldPass Pass(registry_, BoundPointers, ctx.fnName, LocalPeriods);
+#ifdef EJIT_DSAN
+    Pass.setDsanCapture(ctx.dsanCapture);
+    Pass.setDsanNoFoldLoads(ctx.dsanMode);
+#endif
     Run(Pass);
   }
 }

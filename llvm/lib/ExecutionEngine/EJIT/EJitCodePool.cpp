@@ -57,6 +57,25 @@ bool rangeFitsPool(const CodePool &P, const void *Start, size_t Size) {
 
 } // namespace
 
+EJitFixedRegionSplit llvm::ejit::splitEjitFixedRegion(uintptr_t Base,
+                                                     uintptr_t End,
+                                                     size_t PoolSize,
+                                                     size_t Align) {
+  EJitFixedRegionSplit S;
+  if (End <= Base || Align == 0 || !isPowerOf2_64(Align))
+    return S;
+  size_t Usable = End - Base;
+  if (PoolSize == 0 || PoolSize % Align != 0 || Usable / 2 < PoolSize)
+    return S;
+  size_t Half = static_cast<size_t>(alignDownAddr(Usable / 2, Align));
+  S.Result = EJitFixedSplitResult::Engaged;
+  S.NearBase = Base;
+  S.NearSize = Half;
+  S.FarBase = Base + Half;
+  S.FarSize = Usable - Half;
+  return S;
+}
+
 EJitCodePoolManager::EJitCodePoolManager(Options Opts, RawAllocFn Alloc,
                                          SealFn Seal, SplitFn Split,
                                          EnableRwFn EnableRw)
@@ -93,7 +112,34 @@ bool EJitCodePoolManager::poolHasRoomLocked(const CodePool &P, size_t Size,
 Error EJitCodePoolManager::newActivePoolLocked() {
   uint8_t *Base = nullptr;
 
-  if (Opts_.fixedSize > 0) {
+  if (Opts_.fixedSize > 0 && Opts_.fixedTailCarve) {
+    // Tail carve (Tier-1 far slice): pools come off the region end toward the
+    // front, so near (front) and far (tail) pools grow toward each other and
+    // stop at the shared boundary — the two tiers can never share a pool.
+    // poolSize is a multiple of poolAlign (ctor-enforced), so every carved
+    // pool stays poolAlign-aligned; the bytes above alignDown(RegionEnd) are
+    // tail slack (mirrors the front carve's head slack). Exhaustion is the
+    // same clean Error: no fallback to RawAllocFn.
+    uintptr_t RegionEnd = Opts_.fixedBase + Opts_.fixedSize;
+    uintptr_t Ceiling = alignDownAddr(RegionEnd, Opts_.poolAlign);
+    uintptr_t Usable =
+        Ceiling > Opts_.fixedBase ? Ceiling - Opts_.fixedBase : 0;
+    if (FixedUsed_ + Opts_.poolSize > Usable) {
+      EJIT_DIAG("newActivePool FAIL: fixed region exhausted (tail carve) "
+                "used=%zu of %zu",
+                FixedUsed_, Usable);
+      return make_error<StringError>(
+          "EJitCodePool: fixed code-pool region exhausted (used " +
+              Twine(FixedUsed_) + " of " + Twine(Usable) +
+              " bytes; no fallback to dynamic allocation)",
+          inconvertibleErrorCode());
+    }
+    Base = reinterpret_cast<uint8_t *>(Ceiling - FixedUsed_ - Opts_.poolSize);
+    FixedUsed_ += Opts_.poolSize;
+    EJIT_DIAG("newActivePool: fixed region (tail) base=%p size=%zu "
+              "used=%zu/%zu",
+              static_cast<void *>(Base), Opts_.poolSize, FixedUsed_, Usable);
+  } else if (Opts_.fixedSize > 0) {
     // Fixed-region mode: carve the next poolAlign-aligned pool from the
     // pre-reserved region [fixedBase, fixedBase + fixedSize) (e.g. a
     // linker-script .text.ejit bounded by __ejit_code_start/__ejit_code_end).
@@ -678,6 +724,7 @@ EJitCodePoolManager::Stats EJitCodePoolManager::getStats() const {
   S.splitInvocations = SplitInvocations_;
   S.rwEnableInvocations = RwEnableInvocations_;
   S.finalizedRangeCount = FinalizedRanges_.size();
+  S.usesFixedRegion = Opts_.fixedSize > 0 ? 1 : 0;
   for (auto &P : Pools_) {
     S.reservedBytes += P->size;
     S.usedBytes += P->used;

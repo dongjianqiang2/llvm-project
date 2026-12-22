@@ -397,6 +397,13 @@ def doit_gc_merge(args):
         "ejit_print_dumped_module",
         "ejit_dump_func_ir", "ejit_dump_func_asm", "dump_all_ir", "dump_all_asm",
         "ejit_print_period_const_ranking", "ejit_print_mayconst_ranking",
+        "ejit_dsan_dump",
+        "ejit_init_dsan", "ejit_dsan_rotation_status",
+        # EJIT-DSAN entry-stub hooks: emitted JIT code calls these through
+        # absolute symbols (same shape as the inline-cache root above — the
+        # caller lives in JIT'd code, not in the runtime, so gc-merge would
+        # discard them without an explicit root).
+        "__ejit_dsan_gate", "__ejit_dsan_mismatch",
         "ejit_vp_get_stats",
         "ejit_reuse_diag_print", "ejit_reuse_diag_config", "ejit_reuse_diag_reset",
         "ejit_reuse_diag_print_summary",

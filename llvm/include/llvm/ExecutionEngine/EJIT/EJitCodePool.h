@@ -58,6 +58,29 @@ struct CodePool {
   size_t used = 0;
 };
 
+/// Outcome of splitting the fixed code-pool region into near/far slices
+/// (EJIT_FIXED_CODE_POOL_FOR_T1).
+enum class EJitFixedSplitResult {
+  /// No split: the caller keeps the whole region for near; far stays dynamic.
+  NotEngaged,
+  /// Near/Far hold two disjoint sub-slices of [Base, End).
+  Engaged,
+};
+
+struct EJitFixedRegionSplit {
+  EJitFixedSplitResult Result = EJitFixedSplitResult::NotEngaged;
+  uintptr_t NearBase = 0;
+  size_t NearSize = 0;
+  uintptr_t FarBase = 0;
+  size_t FarSize = 0;
+};
+
+/// Split [Base, End) half/half, rounding the cut down to Align. Engages only
+/// when each side can hold at least one PoolSize (and PoolSize is a multiple
+/// of Align), so the split never starves a slice.
+EJitFixedRegionSplit splitEjitFixedRegion(uintptr_t Base, uintptr_t End,
+                                          size_t PoolSize, size_t Align);
+
 /// Manages a set of 2MiB-aligned JIT code pools with bump allocation and
 /// page-granular RW->RX sealing. Not coupled to LLVM containers
 /// for the code bytes themselves; the code storage comes exclusively from the
@@ -124,6 +147,12 @@ public:
     /// allocation.
     uintptr_t fixedBase = 0;
     size_t fixedSize = 0;
+    /// Fixed mode only: carve pools from the region TAIL toward the front
+    /// (first pool ends at alignDown(fixedBase + fixedSize, poolAlign); the
+    /// unaligned tail bytes are slack, mirroring the front carve's head
+    /// slack). Used by the Tier-1 far slice so near (front) and far (tail)
+    /// pools grow toward each other and stop at the shared boundary.
+    bool fixedTailCarve = false;
     /// When true, the fixed region starts read-only (code segment, RX) and each
     /// slab is enable_rw'd before writing. Ignored unless fixedSize > 0.
     /// Default false (data-region placement, RW).
@@ -145,6 +174,10 @@ public:
                                     ///< (per 4K page, code-segment mode only)
     size_t finalizedRangeCount = 0; ///< distinct executable ranges recorded
                                     ///< (duplicates are not double-counted)
+    size_t usesFixedRegion = 0;   ///< 1 = pools are carved from the fixed
+                                  ///< reserved region (not dynamically
+                                  ///< allocated); manager-only diagnostic,
+                                  ///< not part of the nine shared counters
   };
 
   EJitCodePoolManager(Options Opts, RawAllocFn Alloc, SealFn Seal,

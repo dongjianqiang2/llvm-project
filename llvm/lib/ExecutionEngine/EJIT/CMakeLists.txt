@@ -108,6 +108,11 @@ set(EJIT_SOURCES
 
 # PASS3 always emits the shared taskpool C ABI.
 list(APPEND EJIT_SOURCES EJitSharedTaskPool.cpp EJitSharedPlatform.cpp)
+
+# Worker-only period_const substitution verifier (diagnostic trial, PR 278).
+if(EJIT_DSAN)
+  list(APPEND EJIT_SOURCES EJitDsan.cpp)
+endif()
 if(EJIT_FREESTANDING)
   list(APPEND EJIT_SOURCES EJitSreTask_sre.cpp)
   set(EJIT_SRE_TASK_PRIORITY "20" CACHE STRING
@@ -229,6 +234,13 @@ if(EJIT_SRE_CODE_POOL AND EJIT_FIXED_CODE_POOL)
   target_compile_definitions(LLVMEJIT PRIVATE EJIT_FIXED_CODE_POOL)
 endif()
 
+# Tier-1 (far) pool fixed slice. Scoped PRIVATE: EJITRepresentativeRuntimeTests
+# compiles EJitSrePlatform.cpp without this macro (and without an enable_rw
+# host shim), so the definition must not leak past LLVMEJIT.
+if(EJIT_SRE_CODE_POOL AND EJIT_FIXED_CODE_POOL AND EJIT_FIXED_CODE_POOL_FOR_T1)
+  target_compile_definitions(LLVMEJIT PRIVATE EJIT_FIXED_CODE_POOL_FOR_T1)
+endif()
+
 # EJIT_ICACHE_DIM_SIZE: per-dim bound D of the multi-version inline cache.
 # Used by icacheFill/icacheTry linearization in EJitSharedTaskPool. Must match
 # the AOT -mllvm -print-ejit-icache-dim-size value (both from the top-level CMake
@@ -247,6 +259,22 @@ target_compile_definitions(LLVMEJIT PRIVATE
 if(NOT (EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE STREQUAL ""))
   target_compile_definitions(LLVMEJIT PRIVATE
     EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE=${EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE})
+endif()
+
+if(EJIT_DSAN)
+  target_compile_definitions(LLVMEJIT PRIVATE
+    EJIT_DSAN_IDLE_TICKS=${EJIT_DSAN_IDLE_TICKS}
+    EJIT_DSAN_STEP_BUDGET=${EJIT_DSAN_STEP_BUDGET}
+    EJIT_DSAN_YIELD_EVERY=${EJIT_DSAN_YIELD_EVERY}
+    EJIT_DSAN_MAX_WATCHES=${EJIT_DSAN_MAX_WATCHES}
+    EJIT_DSAN_MAX_VERSIONS=${EJIT_DSAN_MAX_VERSIONS}
+    EJIT_DSAN_SCAN_INTERVAL=${EJIT_DSAN_SCAN_INTERVAL}
+    EJIT_DSAN_SCANS_PER_FUNCTION=${EJIT_DSAN_SCANS_PER_FUNCTION}
+    EJIT_DSAN_WATCHDOG_CALLS=${EJIT_DSAN_WATCHDOG_CALLS}
+    EJIT_DSAN_MAX_SLOTS=${EJIT_DSAN_MAX_SLOTS}
+    EJIT_DSAN_MAX_CORES=${EJIT_DSAN_MAX_CORES}
+    EJIT_DSAN_MAX_SITES=${EJIT_DSAN_MAX_SITES}
+    EJIT_DSAN_MAX_FULLSITES=${EJIT_DSAN_MAX_FULLSITES})
 endif()
 
 # Cross-core fnPtr sharing capability (option declared in llvm/CMakeLists.txt,

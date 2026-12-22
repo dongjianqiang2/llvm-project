@@ -1074,6 +1074,71 @@ bool EJitSharedTaskPool::versionsCurrent(const EJitCompileRequest &req) const {
   return true;
 }
 
+#ifdef EJIT_DSAN
+bool EJitSharedTaskPool::requestDsanDump() {
+  if (!asyncServiceAvailable() || !dsanFn_ ||
+      state_->ownerCoreId.loadAcquire() != EJitCoreId::current())
+    return false;
+  // Synchronous report: print rows + stats in the CALLER's context (the
+  // guard above already pins that context to the owner core, the same core
+  // the verifier lives on) and return only when the report is complete.
+  // The verifier excludes the worker's periodic scan while the report
+  // prints, so compile/publish work keeps the core but never the scan.
+  return dsanFn_(dsanCtx_, true);
+}
+
+std::optional<bool>
+EJitSharedTaskPool::dsanLive(const EJitCompileRequest &Req,
+                                    uintptr_t Fn) const {
+  if (!state_ || !Fn || Req.numDims > kEJitSharedMaxDims ||
+      state_->initState.loadAcquire() != kReady ||
+      state_->generation.loadAcquire() != Req.generation ||
+      !versionsCurrent(Req))
+    return false;
+  for (unsigned I = 0; I < Req.numDims; ++I)
+    if (!isInstanceActive(Req.dims[I].dimType, Req.dims[I].instanceId))
+      return false;
+  const auto Key = hashIdentity(stripReqTier(Req.funcIndex), Req.dims,
+                                Req.numDims);
+  auto &Bucket = state_->buckets[Key % kEJitSharedCacheBuckets];
+  // Another publisher may still be finishing a Sync request. Snapshot
+  // identity only; do not perform a real dispatch lookup or count a hit.
+#ifdef EJIT_SRE_TASKPOOL_NO_RECLAIM
+  uint32_t Seq;
+  if (!bucketSeqBegin(Bucket, Seq))
+    return std::nullopt;
+#else
+  if (!bucketTryRead(Bucket))
+    return std::nullopt;
+#endif
+  bool Match = false;
+  for (const auto &Slot : Bucket.slots) {
+    if (Slot.state.loadAcquire() !=
+            static_cast<uint32_t>(EJitSharedSlotState::Ready) ||
+        Slot.fnPtr.loadAcquire() != Fn || Slot.identityHash != Key ||
+        Slot.generation != Req.generation ||
+        Slot.tier.loadAcquire() != decodeReqTier(Req.funcIndex) ||
+        Slot.funcIndex != stripReqTier(Req.funcIndex) ||
+        Slot.numDims != Req.numDims)
+      continue;
+    Match = true;
+    for (unsigned I = 0; I < Req.numDims; ++I)
+      Match &= Slot.dims[I].dimType == Req.dims[I].dimType &&
+               Slot.dims[I].instanceId == Req.dims[I].instanceId &&
+               Slot.versions[I] == Req.versions[I];
+    if (Match)
+      break;
+  }
+#ifdef EJIT_SRE_TASKPOOL_NO_RECLAIM
+  if (!bucketSeqStable(Bucket, Seq))
+    return std::nullopt;
+#else
+  bucketReadRelease(Bucket);
+#endif
+  return Match;
+}
+#endif
+
 //===----------------------------------------------------------------------===//
 // Dedup helpers (§3.5) over the shared flat slots. Each slot stores the OWNER
 // GENERATION that claimed it (0 = free), so cross-generation clears are
@@ -4440,6 +4505,8 @@ void initSharedStorage(EJitSharedTaskPoolState *st, uint32_t mode,
   forEachPoolCounter(Clear, st->codePoolStats);
   forEachPoolCounter(Clear, st->codePoolStats.near);
   forEachPoolCounter(Clear, st->codePoolStats.far);
+  st->codePoolStats.near.usesFixedRegion.storeRelaxed(0);
+  st->codePoolStats.far.usesFixedRegion.storeRelaxed(0);
   // Per-core, per-pool 4K split readiness (ABI v5). MUST be cleared on every
   // (re)initialization: a stale splitDone bit from an earlier generation would
   // otherwise make a peer skip split_2m_to_4k for a pool the new generation
@@ -5753,6 +5820,11 @@ void EJitSharedTaskPool::publishCodePoolStats() {
   forEachPoolCounter(Store, state_->codePoolStats, s);
   forEachPoolCounter(Store, state_->codePoolStats.near, s.near);
   forEachPoolCounter(Store, state_->codePoolStats.far, s.far);
+  // Placement mode bits (outside the nine-counter visitor).
+  state_->codePoolStats.near.usesFixedRegion.storeRelaxed(
+      s.near.usesFixedRegion);
+  state_->codePoolStats.far.usesFixedRegion.storeRelaxed(
+      s.far.usesFixedRegion);
 }
 
 void EJitSharedTaskPool::compilePendingBatchRequests() {
@@ -6051,6 +6123,10 @@ bool EJitSharedTaskPool::readCodePoolStats(EJitCodePoolStatsOut *out) const {
   auto Read = [](uint64_t &Dst, const auto &Src) { Dst = Src.loadRelaxed(); };
   forEachPoolCounter(Read, out->near, state_->codePoolStats.near);
   forEachPoolCounter(Read, out->far, state_->codePoolStats.far);
+  out->near.usesFixedRegion =
+      state_->codePoolStats.near.usesFixedRegion.loadRelaxed();
+  out->far.usesFixedRegion =
+      state_->codePoolStats.far.usesFixedRegion.loadRelaxed();
   sumPoolCounters(*out, out->near, out->far);
   return true;
 }
@@ -6238,7 +6314,13 @@ void EJitSharedTaskPool::runCompile(const EJitCompileRequest &req,
     return;
   }
   void *fn = nullptr;
+#ifdef EJIT_DSAN
+  bool ok = dsanCompileFn_
+                ? dsanCompileFn_(dsanCtx_, req, &fn)
+                : compileFn_ && compileFn_(compileCtx_, req, &fn);
+#else
   bool ok = compileFn_ && compileFn_(compileCtx_, req, &fn);
+#endif
   if (!ok || !fn) {
     dropBatchRequestMarker();
     dedupClear(req.funcIndex, Claim);
@@ -6468,7 +6550,15 @@ bool EJitSharedTaskPool::pollOne() {
     EJIT_STAT_INC(state_->counters.compileFailed);
     return true;
   }
+  // DSAN mode runs every compile as a plain Baseline and has no publication
+  // cadence to flush the batch on (PGO flows never hit the staging: their
+  // first compile is Instrumented and immediate). Keep DSAN-mode Baselines
+  // on the immediate path — the unbatched one — giving up the allocation
+  // sorting a diagnostic mode does not need.
   if (codeReadyFn_ && codeBatchFlushFn_ &&
+#ifdef EJIT_DSAN
+      !dsanCompileFn_ &&
+#endif
       decodeReqTier(Req.funcIndex) == kEJitTierBaseline) {
     if (pendingBatchCompiles_.size() >= kEJitSharedQueueSlots) {
       dedupClear(Req.funcIndex,
@@ -6493,6 +6583,13 @@ bool EJitSharedTaskPool::pollOne() {
     return true;
   }
   runCompile(Req);
+#ifdef EJIT_DSAN
+  // The immediate DSAN compile parks its result in the batch publication
+  // (freshly linked code stays RW until the flush seals it); flush here so
+  // the version goes live without any business-side publish call.
+  if (dsanCompileFn_ && decodeReqTier(Req.funcIndex) == kEJitTierBaseline)
+    (void)flushCodeBatch();
+#endif
   return true;
 }
 
@@ -6550,7 +6647,13 @@ EJitWorkerStep EJitSharedTaskPool::workerPollOnce() {
       Consumed = true;
     if (pollOne())
       return EJitWorkerStep::Consumed;
-    return Consumed ? EJitWorkerStep::Consumed : EJitWorkerStep::Idle;
+    if (Consumed)
+      return EJitWorkerStep::Consumed;
+#ifdef EJIT_DSAN
+    if (dsanFn_)
+      dsanFn_(dsanCtx_, false);
+#endif
+    return EJitWorkerStep::Idle;
   }
   case EJitSharedInitState::Initializing:
     // The owner is still arming the pool. The SRE task may have been scheduled

@@ -224,6 +224,7 @@ cmake -S llvm -B build-ejit-sre-pool \
 | `EJIT_SRE_CODE_POOL_PTNO` | 8 | 传给 `SRE_MemDbgAlloc` 的分区号 ptNo |
 | `EJIT_SRE_ENABLE_EX` | 随 `EJIT_SRE_CODE_POOL` | 关闭后代码仍走池，但不做权限翻转（bring-up/测量用） |
 | `EJIT_FIXED_CODE_POOL` | OFF | 固定区域代码池（**代码段**）：用链接脚本 `[__ejit_code_start, __ejit_code_end)`（段名 `.text.ejit`）替代 `SRE_MemDbgAlloc`，给 JIT 稳定地址（±128MiB 内直 `bl`/`adrp`）。写前 `enable_rw`（RX->RW）、finalize `enable_ex`（RW->RX）。需平台 `enable_rw`。仅在 `EJIT_SRE_CODE_POOL=ON` 时生效。详见 §14 |
+| `EJIT_FIXED_CODE_POOL_FOR_T1` | 通用 OFF，大端生产 preset ON | Online-PGO Tier-1（far 池）也固定化：预留区切两段，near（Baseline/Tier-2）用前段、far（Tier-1）用后段。对半分（2MiB 粒度）。要求 `EJIT_SRE_CODE_POOL` 与 `EJIT_FIXED_CODE_POOL` 均 ON。详见 §14.4 |
 
 平台接口（在 `EJitSrePlatform.cpp` 内**仅声明、不定义**，避免污染通用命名空间）：
 
@@ -625,3 +626,56 @@ peer 准备任一步失败（缺 `enable_rw` callback、`enable_rw`/`enable_ex` 
 `requiresPeerEnableRw`、`writableRanges[]`），Tier-2 覆盖 Tier-1 时不会继承旧可写范围；
 `initSharedStorage`（owner 选举/reinit）把所有 slot 的 writable 元数据与 prepared bit
 清零，generation 不匹配的发布在 commit gate 被拒——stale writable range 不会被新 slot 继承。
+
+### 14.4 Tier-1 固定片（EJIT_FIXED_CODE_POOL_FOR_T1）
+
+**配置**：生产 preset `ejit-minimal-aarch64_be` 默认开启本开关。预留区满足分区条件时，
+online-PGO Tier-1（far 池）从 `.text.ejit` 后段分配，不再依赖 `SRE_MemDbgAlloc`。
+若需恢复动态分配（默认 ptNo=8），配置时显式传入 `-DEJIT_FIXED_CODE_POOL_FOR_T1=OFF`。
+
+**分区规则**（纯函数 `splitEjitFixedRegion`，near/far 两个 manager 各自独立调用同一函数
+推导，无共享状态，两个子区间永不重叠）：
+
+| 情形 | near（Baseline/Tier-2） | far（Tier-1） |
+|---|---|---|
+| host 区域缺失 | 回退动态（现状） | 回退动态（现状） |
+| 区域 < 2 pool | **保留整区域固定**（不回归宏 OFF 行为） | 回退动态 + 诊断 |
+| 区域 ≥ 2 pool | 前段固定 | 后段固定（对半，2MiB 粒度向下取整） |
+| 运行期 far 片耗尽 | — | clean Error → 该函数 T1 编译失败 → 保持 AOT |
+
+门控为 `usable ≥ 2·poolSize` 且 `poolSize` 为 `poolAlign` 倍数，保证两段各至少
+1 pool，永不饿死任何一段。链接脚本不需要任何新增符号——沿用既有的
+`__ejit_code_start`/`__ejit_code_end` 块即可。
+
+**刻切方向（相向生长）**：near 池从区域前段**从前往后**刻（既有行为）；far 池从区域
+末尾**从后往前**刻（`Options::fixedTailCarve`，首池结束于 `alignDown(区域末尾, 2MiB)`，
+未对齐尾部字节为 slack，与前段的头部 slack 对称）。两个 tier 相向生长、止于共享边界，
+**永不共享一个池**——一阶段函数只落 far 池、二阶段函数只落 near 池是结构性保证。
+
+**T1 语义完全保留**：far 池刻切/封固/发布路径全部不变——仍是非批量封印（finalize 立即
+逐页 `enable_ex` 立即发布，业务核马上开始采样）、仍是页对齐布局（T1 分配含 `__profc_`
+可写段，不走 near 池的 16B 紧凑打包）、`ejit_get_code_pool_stats_v2` 的 far 统计自动
+反映固定片（C ABI 结构零改动）。耗尽复用 near 池既有契约：clean Error（"no fallback
+to dynamic allocation"），不回退 `SRE_MemDbgAlloc`。
+
+**诊断区分 T1/T2 池来源**：`ejit_print_code_pool_stats` 的 near/far 行标签带内存来源
+模式——`near(final,fixed)`/`near(final,dynamic)`、`far(tier1,fixed)`/`far(tier1,dynamic)`。
+模式位由 owner 侧 manager 选项（`fixedSize > 0`）决定，随既有 stats 镜像发布，跨核一致；
+不进 C ABI 计数器结构（`forEachPoolCounter` 的九计数器契约不变）。
+
+**peer 影响**：far 固定 → `needsEnableRw=true` → T1 range 的 `requiresPeerEnableRw=1`，
+peer 核须按 §14.3 的准备顺序对 `__profc_` 可写页 `enable_rw` 后才能执行 T1 代码；准备
+失败走既有 `readyButNotShareable` → 该核回退 AOT。机制与 §14.3 完全一致，零新增代码。
+
+**容量指引**：宏 ON 缺省把 near 容量近似砍半（16M 区域 → near ~3 pool + far ~4 pool：
+usable ≈14M，扣除最多 2MiB 头部对齐 slack；对半向下取整到 2MiB，far 拿取整余量）。
+产品应按 T1/T2 实际代码量重新规划区域大小，尤其要确认前段能容纳全部 Baseline/Tier-2 代码。
+
+**板端验收清单**：
+
+1. `readelf -SW` 确认 `.text.ejit` 区间。
+2. 上电看 `makeSreCodePoolManager` 的 near/far slice 诊断（各自区间与 pool 数）。
+3. 跑在线 PGO 负载后 `ejit_print_code_pool_stats`：far 行标签为 `far(tier1,fixed)` 且
+   far.poolCount > 0、far 池基址落在后段区间；near 正常。
+4. far 片收缩到 1 pool 的耗尽演练：出现 clean 耗尽诊断、受影响函数保持 AOT、进程不崩。
+5. 非 owner 核执行 T1：确认 peer `enable_rw` `__profc_` 页路径（§14.3 prepared bit 置位）。

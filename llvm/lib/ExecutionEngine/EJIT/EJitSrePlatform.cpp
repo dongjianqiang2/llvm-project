@@ -26,6 +26,12 @@
 
 #include <cstdint>
 
+// The CMake option validates this, but a manual -D can bypass it: without
+// EJIT_FIXED_CODE_POOL the FOR_T1 wiring below silently compiles out.
+#if defined(EJIT_FIXED_CODE_POOL_FOR_T1) && !defined(EJIT_FIXED_CODE_POOL)
+#error "EJIT_FIXED_CODE_POOL_FOR_T1 requires EJIT_FIXED_CODE_POOL"
+#endif
+
 #ifndef EJIT_SRE_CODE_POOL_SIZE
 #define EJIT_SRE_CODE_POOL_SIZE                                                \
   (static_cast<unsigned long long>(2) * 1024 * 1024)
@@ -208,11 +214,37 @@ llvm::ejit::makeSreCodePoolManager(EJitCodePoolPlacement Placement) {
   // fall back to SRE_MemDbgAlloc (a too-small fixed region would exhaust on
   // every compile). A fixed region gives a stable JIT address range and, when
   // placed within +-128MiB of .text, lets codegen use direct bl/adrp.
+  uintptr_t FBase = reinterpret_cast<uintptr_t>(__ejit_code_start);
+  uintptr_t FEnd = reinterpret_cast<uintptr_t>(__ejit_code_end);
+  uintptr_t AlignedBase = (FBase + (static_cast<uintptr_t>(k2MiB) - 1)) &
+                          ~(static_cast<uintptr_t>(k2MiB) - 1);
+#ifdef EJIT_FIXED_CODE_POOL_FOR_T1
+  // Split the region so Tier-1 (far) can also run without SRE_MemDbgAlloc:
+  // near takes the front slice, far the back slice. Both managers derive the
+  // same disjoint slices from the same symbols — no shared state.
+  EJitFixedRegionSplit RegionSplit = splitEjitFixedRegion(
+      AlignedBase, FEnd, static_cast<size_t>(kSrePoolSize), k2MiB);
+  const bool FarHasFixedSlice =
+      RegionSplit.Result == EJitFixedSplitResult::Engaged;
+#endif
   if (Placement == EJitCodePoolPlacement::NearFixed) {
-    uintptr_t FBase = reinterpret_cast<uintptr_t>(__ejit_code_start);
-    uintptr_t FEnd = reinterpret_cast<uintptr_t>(__ejit_code_end);
-    uintptr_t AlignedBase = (FBase + (static_cast<uintptr_t>(k2MiB) - 1)) &
-                            ~(static_cast<uintptr_t>(k2MiB) - 1);
+#ifdef EJIT_FIXED_CODE_POOL_FOR_T1
+    if (FarHasFixedSlice) {
+      // The tail is pinned to Tier-1: near must take only the front slice
+      // (the whole region would overlap far pools).
+      Opts.fixedBase = RegionSplit.NearBase;
+      Opts.fixedSize = RegionSplit.NearSize;
+      EJIT_DIAG(
+          "makeSreCodePoolManager: FIXED near slice [0x%llx,0x%llx) "
+          "usable=%llu (~%llu pools of %lluB)",
+          static_cast<unsigned long long>(RegionSplit.NearBase),
+          static_cast<unsigned long long>(RegionSplit.NearBase +
+                                          RegionSplit.NearSize),
+          static_cast<unsigned long long>(RegionSplit.NearSize),
+          static_cast<unsigned long long>(RegionSplit.NearSize / kSrePoolSize),
+          static_cast<unsigned long long>(kSrePoolSize));
+    } else
+#endif
     if (FEnd > AlignedBase && (FEnd - AlignedBase) >= kSrePoolSize) {
       Opts.fixedBase = AlignedBase;
       Opts.fixedSize = FEnd - AlignedBase;
@@ -240,6 +272,39 @@ llvm::ejit::makeSreCodePoolManager(EJitCodePoolPlacement Placement) {
           static_cast<unsigned>(kSrePtNo));
     }
   }
+#ifdef EJIT_FIXED_CODE_POOL_FOR_T1
+  else if (FarHasFixedSlice) {
+    // Tier-1 keeps far-pool semantics: non-batched seal (immediate enable_ex
+    // at finalize, immediate publish) and kind=Far stats. Pools carve from
+    // the region tail toward the front, mirroring the near front carve, so
+    // the two tiers grow toward each other and stop at the shared boundary.
+    // Exhaustion is the existing clean Error — the affected function stays
+    // AOT.
+    Opts.fixedBase = RegionSplit.FarBase;
+    Opts.fixedSize = RegionSplit.FarSize;
+    Opts.fixedTailCarve = true;
+    EJIT_DIAG(
+        "makeSreCodePoolManager: FIXED far (Tier-1) slice [0x%llx,0x%llx) "
+        "usable=%llu (~%llu pools of %lluB); Tier-1 no longer uses "
+        "SRE_MemDbgAlloc",
+        static_cast<unsigned long long>(RegionSplit.FarBase),
+        static_cast<unsigned long long>(RegionSplit.FarBase + RegionSplit.FarSize),
+        static_cast<unsigned long long>(RegionSplit.FarSize),
+        static_cast<unsigned long long>(RegionSplit.FarSize / kSrePoolSize),
+        static_cast<unsigned long long>(kSrePoolSize));
+  } else {
+    EJIT_DIAG(
+        "makeSreCodePoolManager: far fixed slice absent or too small "
+        "(region sym=[0x%llx,0x%llx) alignedBase=0x%llx usable=%llu); Tier-1 "
+        "far pool stays SRE_MemDbgAlloc ptNo=%u",
+        static_cast<unsigned long long>(FBase),
+        static_cast<unsigned long long>(FEnd),
+        static_cast<unsigned long long>(AlignedBase),
+        static_cast<unsigned long long>(
+            FEnd > AlignedBase ? FEnd - AlignedBase : 0),
+        static_cast<unsigned>(kSrePtNo));
+  }
+#endif
 #endif
 
 #ifdef EJIT_FIXED_CODE_POOL

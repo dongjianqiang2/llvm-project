@@ -1445,6 +1445,35 @@ TEST_F(SharedTaskPoolTest, PgoBoundPointerIsReadOnlyDuringCompile) {
   EXPECT_EQ(Observer.lastRawPtr, nullptr);
 }
 
+#ifdef EJIT_DSAN
+TEST_F(SharedTaskPoolTest, DsanModeBaselinesSkipBatchStaging) {
+  EJitSharedTaskPool owner;
+  BatchPublishCtx Batch;
+  PublishObserver Observer;
+  EJitCoreId::setCurrentForTest(0);
+  owner.bind(state_.get());
+  owner.setCompiler(&mockBatchCompile, &Batch);
+  owner.setPublishCallback(&PublishObserver::notify, &Observer);
+  owner.setCodeBatchCallbacks(&mockBatchReady, &mockBatchFlush, &Batch);
+  owner.setDsanCallbacks(&mockBatchCompile, nullptr, &Batch);
+  owner.setMode(EJitCompileMode::Async);
+  ASSERT_EQ(owner.init(), EJitSharedTaskPool::InitResult::BecameOwner);
+
+  ASSERT_EQ(owner.compileOrGet(2, nullptr, 0, nullptr).status,
+            EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(owner.pollOne());
+  // DSAN mode compiles every request as a plain Baseline with no explicit
+  // publication to flush the batch on, so the request must compile (and
+  // publish) immediately instead of staging.
+  ASSERT_EQ(Batch.compileOrder.size(), 1u);
+  ASSERT_EQ(owner.pendingPublishCount(), 0u);
+  auto hit = owner.compileOrGet(2, nullptr, 0, nullptr);
+  ASSERT_EQ(hit.status, EJitCompileOrGetStatus::CacheHit);
+  if (hit.hasReadToken)
+    owner.releaseRead(hit.bucketIndex);
+}
+#endif
+
 //===----------------------------------------------------------------------===//
 // 6/ Cross-core dedup: same key submitted by two cores compiles once.
 //===----------------------------------------------------------------------===//
@@ -2203,8 +2232,9 @@ TEST_F(SharedTaskPoolTest, PeerReadsNearFarCountersAndLegacyTotals) {
   bringUpOwner(owner);
   owner.setCodePoolStatsProvider(
       [](void *, EJitCodePoolStatsOut *s) {
-        s->near = {1, 2, 3, 4, 5, 6, 7, 8, 9};
-        s->far = {10, 20, 30, 40, UINT64_C(1) << 33, 60, 70, 80, 90};
+        // usesFixedRegion (10th field): near fixed, far dynamic.
+        s->near = {1, 2, 3, 4, 5, 6, 7, 8, 9, 1};
+        s->far = {10, 20, 30, 40, UINT64_C(1) << 33, 60, 70, 80, 90, 0};
         s->poolCount = 11;
         s->sealedCount = 22;
         s->activeCount = 33;
@@ -2238,6 +2268,11 @@ TEST_F(SharedTaskPoolTest, PeerReadsNearFarCountersAndLegacyTotals) {
   EXPECT_EQ(s.finalizedRangeCount, 99u);
   EXPECT_EQ(state_->codePoolStats.reservedBytes.loadRelaxed(), s.reservedBytes);
   EXPECT_EQ(state_->codePoolStats.finalizedRangeCount.loadRelaxed(), 99u);
+  EXPECT_EQ(s.near.usesFixedRegion, 1u);
+  EXPECT_EQ(s.far.usesFixedRegion, 0u);
+  EXPECT_EQ(
+      state_->codePoolStats.near.usesFixedRegion.loadRelaxed(), 1u);
+  EXPECT_EQ(state_->codePoolStats.far.usesFixedRegion.loadRelaxed(), 0u);
 }
 
 TEST_F(SharedTaskPoolTest, PublishCallbackRunsAfterCommit) {
@@ -3117,6 +3152,41 @@ TEST_F(SharedTaskPoolTest, PreservedOwnerRejectsOrdinaryPeer) {
 TEST_F(SharedTaskPoolTest, OrdinaryOwnerRejectsPreservedPeer) {
   checkCompilePolicyAttach(false, true,
                            EJitSharedTaskPool::InitResult::FingerprintMismatch);
+}
+
+TEST_F(SharedTaskPoolTest, PeerInitCannotMixDsanCompilePolicy) {
+  // The compile-policy fingerprint must encode enableDsan: a mixed boot
+  // (plain-owner + DSAN peer, or the reverse) would otherwise attach and
+  // the single worker compiles per the OWNER's mode — the DSAN peer silently
+  // loses every check. Same-core init exclusivity cannot see this.
+  using Result = EJitSharedTaskPool::InitResult;
+  Config Plain, Dsan;
+  Dsan.enableDsan = true;
+  const auto Fingerprint = [](const Config &C) {
+    return sharedCompilePolicyFingerprint(12, 34, C);
+  };
+  ASSERT_NE(Fingerprint(Plain), Fingerprint(Dsan));
+  auto Boot = [&](const Config &Owner, const Config &Peer) {
+    EJitCoreId::setCurrentForTest(0);
+    EJitSharedTaskPool O;
+    O.bind(state_.get());
+    O.setCompiler(&mockCompile, nullptr);
+    O.setMode(EJitCompileMode::Async);
+    O.setRegistrationFingerprint(Fingerprint(Owner));
+    EXPECT_EQ(O.init(), Result::BecameOwner);
+    EJitCoreId::setCurrentForTest(1);
+    EJitSharedTaskPool P;
+    P.bind(state_.get());
+    P.setCompiler(&mockCompile, nullptr);
+    P.setMode(EJitCompileMode::Async);
+    P.setRegistrationFingerprint(Fingerprint(Peer));
+    const Result R = P.init();
+    O.ownerShutdown();
+    return R;
+  };
+  EXPECT_EQ(Boot(Plain, Dsan), Result::FingerprintMismatch);
+  EXPECT_EQ(Boot(Dsan, Plain), Result::FingerprintMismatch);
+  EXPECT_EQ(Boot(Dsan, Dsan), Result::AttachedReady);
 }
 
 TEST_F(SharedTaskPoolTest, PeerInitCannotChangeOwnerProfilePolicy) {

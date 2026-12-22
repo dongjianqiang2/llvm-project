@@ -3,6 +3,9 @@
 #include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
 #include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "EJitCodePoolCounters.h"
+#ifdef EJIT_DSAN
+#include "EJitDsan.h"
+#endif
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
@@ -406,6 +409,8 @@ uint64_t sharedTraceClockThunk(void * /*ctx*/) {
     copyPoolCounters(*out, tiered.total);
     copyPoolCounters(out->near, tiered.near);
     copyPoolCounters(out->far, tiered.far);
+    out->near.usesFixedRegion = tiered.near.usesFixedRegion;
+    out->far.usesFixedRegion = tiered.far.usesFixedRegion;
     return true;
   }
   return false;
@@ -578,6 +583,36 @@ EJitCompileDriver::EJitCompileDriver(const Config &config,
         return static_cast<EJitCompileDriver *>(Ctx)->representativeEntryEnabled(F);
       }, this);
   sharedPool_.setPeriodConstRankingCallback(&sharedPeriodConstRankingThunk, this);
+#ifdef EJIT_DSAN
+  // Use gate: the build knob compiles the feature in; only ejit_init_dsan
+  // registers the DSAN compile/scan callbacks (worker probe slices, the
+  // full-scope scan, and the synchronous dump ride this registration).
+  // Without them the pool compiles through the plain thunk and stays inert.
+  if (config_.enableDsan)
+    sharedPool_.setDsanCallbacks(
+      [](void *Ctx, const EJitCompileRequest &Req, void **Fn) {
+        auto *Driver = static_cast<EJitCompileDriver *>(Ctx);
+        *Fn = Driver->compileNow(Req, /*CollectDsan=*/true);
+        return *Fn != nullptr;
+      },
+      [](void *Ctx, bool Dump) -> bool {
+        auto *Driver = static_cast<EJitCompileDriver *>(Ctx);
+        if (!Driver->dsan_)
+          return true;
+        // Same platform primitive as the worker loop's per-round yield, so a
+        // verifier slice feeds the watchdog exactly like the loop; report
+        // rows pace themselves with the verifier's fixed yield delay.
+        auto Delay = [](void *, uint32_t Ticks) { EJitSreTask::delay(Ticks); };
+        // The pool calls this either from its worker idle path (the periodic
+        // scan, Dump=false) or directly from ejit_dsan_dump() (the
+        // synchronous report, Dump=true, in the caller's context).
+        if (Dump)
+          return Driver->dsan_->dumpNow(Driver->sharedPool_, Delay);
+        Driver->dsan_->idle(Driver->sharedPool_, Delay);
+        return true;
+      },
+      this);
+#endif
   sharedPool_.setWorkerHooks(&EJitCompileDriver::sharedWorkerStart,
                              &EJitCompileDriver::sharedWorkerStop, this);
   // Inject the platform yield so the worker never busy-spins while waiting for
@@ -686,11 +721,22 @@ void EJitCompileDriver::sharedWorkerIdle(void * /*ctx*/, uint32_t ticks) {
 }
 
 bool EJitCompileDriver::sharedOwnerElected(void *ctx) {
-  return static_cast<EJitCompileDriver *>(ctx)->ensureJitEngine();
+  auto *Driver = static_cast<EJitCompileDriver *>(ctx);
+  if (!Driver->ensureJitEngine())
+    return false;
+#ifdef EJIT_DSAN
+  if (Driver->config_.enableDsan)
+    Driver->dsan_ = std::make_unique<EJitDsan>();
+#endif
+  return true;
 }
 
 void EJitCompileDriver::sharedOwnerReleased(void *ctx) {
-  static_cast<EJitCompileDriver *>(ctx)->releaseJitEngine();
+  auto *Driver = static_cast<EJitCompileDriver *>(ctx);
+#ifdef EJIT_DSAN
+  Driver->dsan_.reset();
+#endif
+  Driver->releaseJitEngine();
 }
 
 uint64_t EJitCompileDriver::candidateGroupKey(uint32_t funcIndex,
@@ -2215,7 +2261,8 @@ void EJitCompileDriver::registerSymbol(const std::string &name, void *addr) {
 
 void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
                                      bool storeLru,
-                                     const EJitCompileRequest *request) {
+                                     const EJitCompileRequest *request,
+                                     [[maybe_unused]] bool CollectDsan) {
   auto CapturePipelines = make_scope_exit([&] { capturePipelineStats(); });
   const uint32_t Policy = loader_.getVersionPolicy(cacheKey >> 32);
   const bool Representative = representativeEntryEnabled(cacheKey >> 32);
@@ -2322,6 +2369,16 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   ctx.optLevel = config_.optLevel;
   for (unsigned i = 0; i < dimCount; ++i)
     ctx.dimensions.push_back({periodNames[i], dims[i]});
+#ifdef EJIT_DSAN
+  // All-period capture: every worker compile whose request collects verifier
+  // data records every coverable fold of every registered period; each watch
+  // carries its own source period for the dump rows.
+  EJitDsanCapture VerifyCapture;
+  if (CollectDsan && request && dsan_) {
+    ctx.dsanCapture = &VerifyCapture;
+  }
+  ctx.dsanMode = config_.enableDsan;
+#endif
   if (auto Err = applyRequestBoundPointers(request, meta.boundPointerArgIndices, ctx)) {
     const std::string Reason = toString(std::move(Err));
     EJIT_DIAG("compile FAIL key=0x%016lx func=%s: %s", cacheKey,
@@ -2352,9 +2409,13 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   // (Instrumented); a Tier-2 (PGOUse) recompile synthesizes the in-memory
   // profile from Tier-1's captured counters BEFORE loadBitcode (§5.3: PGOUse
   // consumes ctx.profileData during the JIT transform).
+  // DSAN mode has priority: it runs the plain Baseline pipeline even in
+  // audit builds (no Instrumented version, no Tier-2 recompile).
   const bool RunProfileStages =
-      config_.enablePgo ||
-      (config_.enableProfileAudit && config_.compileMode == CompileMode::Async);
+      (config_.enablePgo ||
+       (config_.enableProfileAudit &&
+        config_.compileMode == CompileMode::Async)) &&
+      !config_.enableDsan;
   // Representative sharing state this compile may consume. Filled by the
   // PGOUse profile selection below and used by the shared physical-code step
   // after the engine/context checks.
@@ -2862,6 +2923,11 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   }
 
   void *funcPtr = *addrOrErr;
+#ifdef EJIT_DSAN
+  if (ctx.dsanCapture)
+    dsan_->onCompiled(*request, reinterpret_cast<uintptr_t>(funcPtr),
+                                std::move(VerifyCapture));
+#endif
 
   // PGO Tier-1: capture counter addresses for a later Tier-2 synthesis (§5.2).
   // The __profc_*/__profd_* globals were forced External by
@@ -2996,13 +3062,15 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   return funcPtr;
 }
 
-void *EJitCompileDriver::compileNow(const EJitCompileRequest &req) {
+void *EJitCompileDriver::compileNow(const EJitCompileRequest &req,
+                                    bool CollectDsan) {
   if (!EJitSharedTaskPool::validCompileRequest(req))
     return nullptr;
-  return compileNowValidated(req);
+  return compileNowValidated(req, CollectDsan);
 }
 
-void *EJitCompileDriver::compileNowValidated(const EJitCompileRequest &req) {
+void *EJitCompileDriver::compileNowValidated(const EJitCompileRequest &req,
+                                             bool CollectDsan) {
   // PGO tier rides in req.funcIndex's top 2 bits (EJitTaskPoolTypes.h). Strip it to
   // recover the real funcIndex - the loader lookup and cacheKey must NOT carry
   // tier (Tier-1 and Tier-2 of the same (funcIndex, dims) share one cacheKey,
@@ -3064,7 +3132,8 @@ void *EJitCompileDriver::compileNowValidated(const EJitCompileRequest &req) {
     unlockRepGroups();
     if (Failed) return nullptr; // raced a terminal decision: no new source read
   }
-  void *Fn = compileCold(cacheKey, tier, /*storeLru=*/false, &req);
+  void *Fn = compileCold(cacheKey, tier, /*storeLru=*/false, &req,
+                         CollectDsan);
   if (representativeEntryEnabled(funcIdx) && tier == kEJitTierPgoUse) {
     bool Terminal = false;
     if (!Fn) {
@@ -3139,6 +3208,10 @@ void EJitCompileDriver::notifyTaskpoolPublished(const EJitCompileRequest &req,
       }
     unlockRepGroups();
   }
+#ifdef EJIT_DSAN
+  if (dsan_)
+    dsan_->onPublished(req, published);
+#endif
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
   const uint32_t AuditTier = decodeReqTier(req.funcIndex);
   if (AuditTier == kEJitTierInstrumented) {
